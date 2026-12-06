@@ -198,6 +198,9 @@ async def inspect_image(
             severity=d.severity,
             color_hex=d.color_hex,
             recommended_action=d.recommended_action,
+            aspect_ratio=d.aspect_ratio,
+            visual_metric=d.visual_metric,
+            risk_rationale=d.risk_rationale,
         )
         for d in analysis.detections
     ]

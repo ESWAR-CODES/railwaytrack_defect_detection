@@ -32,6 +32,9 @@ class DetectionItem(BaseModel):
     severity: str = Field(..., description="Evaluated severity: LOW, MEDIUM, or HIGH")
     color_hex: str = Field(..., description="Severity color code in hex format")
     recommended_action: str = Field(..., description="Maintenance guidance for this defect")
+    aspect_ratio: float = Field(default=1.0, description="Bounding box elongation ratio (max_dim / min_dim)")
+    visual_metric: str = Field(default="", description="Class-specific visual severity metric summary")
+    risk_rationale: str = Field(default="", description="Human-readable rationale for assigned risk level")
 
 
 class InspectionSummary(BaseModel):

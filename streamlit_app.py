@@ -1,8 +1,8 @@
 """Streamlit Deployment Application for AI-Based Multi-Defect Railway Monitoring.
 
 Provides an interactive drone-vision inspection dashboard powered by a pre-trained
-YOLO defect detector, deterministic severity engine, and Track Risk Index (TRI)
-scoring pipeline.
+YOLOv11 defect detector, class-specific visual risk classification, Objective 4
+robustness augmentations, and Track Risk Index (TRI) scoring.
 """
 
 from __future__ import annotations
@@ -22,13 +22,23 @@ import numpy as np
 import pandas as pd
 from PIL import Image, ImageOps
 import streamlit as st
+import streamlit.components.v1 as components
 
 # Ensure repository root is on sys.path for clean backend imports
 ROOT_DIR = Path(__file__).resolve().parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from backend.engine.augmentations import (  # noqa: E402
+    AUGMENTATION_OPTIONS,
+    apply_robustness_augmentation,
+)
 from backend.engine.config_loader import ClassesConfig, load_classes_config  # noqa: E402
+from backend.engine.evaluation_formatter import (  # noqa: E402
+    format_dataset_split_rows,
+    format_per_class_evaluation,
+    load_dataset_summary,
+)
 from backend.engine.inference_service import InferenceService  # noqa: E402
 from backend.engine.severity_engine import FrameAnalysis  # noqa: E402
 
@@ -38,6 +48,7 @@ from backend.engine.severity_engine import FrameAnalysis  # noqa: E402
 
 MODEL_PATH = ROOT_DIR / "backend" / "models" / "best.pt"
 METRICS_PATH = ROOT_DIR / "backend" / "models" / "evaluation_metrics.json"
+DATASET_REPORT_PATH = ROOT_DIR / "backend" / "data" / "processed" / "dataset_report.json"
 DEMO_SAMPLES_DIR = ROOT_DIR / "backend" / "data" / "demo_samples"
 SUPPORTED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
@@ -95,11 +106,49 @@ def inject_custom_css() -> None:
         }}
         section[data-testid="stSidebar"] .stSlider label,
         section[data-testid="stSidebar"] .stCheckbox label,
-        section[data-testid="stSidebar"] .stRadio label {{
+        section[data-testid="stSidebar"] .stRadio label,
+        section[data-testid="stSidebar"] .stSelectbox label {{
             color: {IVORY} !important;
         }}
-        section[data-testid="stSidebar"] div[data-baseweb="select"] * {{
+        /* Eliminate white code boxes and light selectbox surfaces inside dark sidebar */
+        [data-testid="stSidebar"] code {{
+            background: {NAVY_SURFACE} !important;
+            color: {GOLD} !important;
+            border: 1px solid rgba(245, 166, 35, 0.3);
+            padding: 2px 8px;
+            border-radius: 6px;
+        }}
+        [data-testid="stSidebar"] div[data-baseweb="select"] > div {{
+            background-color: {NAVY_SURFACE} !important;
+            border: 1px solid rgba(245, 166, 35, 0.4) !important;
+            border-radius: 6px !important;
+        }}
+        [data-testid="stSidebar"] div[data-baseweb="select"] span,
+        [data-testid="stSidebar"] div[data-baseweb="select"] div,
+        [data-testid="stSidebar"] div[data-baseweb="select"] svg {{
+            color: {IVORY} !important;
+            fill: {IVORY} !important;
+        }}
+        div[data-baseweb="popover"] ul li {{
             color: {NAVY} !important;
+        }}
+        .sidebar-pill {{
+            display: inline-block;
+            background: {NAVY_SURFACE};
+            color: {GOLD} !important;
+            border: 1px solid rgba(245, 166, 35, 0.3);
+            padding: 2px 8px;
+            border-radius: 6px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.80rem;
+            font-weight: 600;
+        }}
+        .sidebar-row {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 0.45rem;
+            font-size: 0.88rem;
         }}
 
         /* Header Banner */
@@ -108,7 +157,7 @@ def inject_custom_css() -> None:
             border-left: 6px solid {GOLD};
             border-radius: 10px;
             padding: 1.25rem 1.5rem;
-            margin-bottom: 1.25rem;
+            margin-bottom: 1.15rem;
             box-shadow: 0 4px 18px rgba(11, 19, 43, 0.12);
         }}
         .hero-title {{
@@ -125,6 +174,35 @@ def inject_custom_css() -> None:
         }}
         .hero-accent {{
             color: {GOLD};
+            font-weight: 600;
+        }}
+
+        /* Result Summary Banner */
+        .result-summary-banner {{
+            background: linear-gradient(135deg, {NAVY} 0%, {NAVY_SURFACE} 100%);
+            border: 1px solid rgba(245, 166, 35, 0.45);
+            border-left: 6px solid {GOLD};
+            border-radius: 10px;
+            padding: 1rem 1.25rem;
+            margin: 0.75rem 0 1rem 0;
+            color: {IVORY};
+            box-shadow: 0 4px 14px rgba(11, 19, 43, 0.10);
+        }}
+        .result-summary-top {{
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.75rem;
+        }}
+        .aug-badge {{
+            display: inline-block;
+            background: rgba(245, 166, 35, 0.18);
+            color: {GOLD};
+            border: 1px solid rgba(245, 166, 35, 0.55);
+            padding: 0.18rem 0.65rem;
+            border-radius: 999px;
+            font-size: 0.78rem;
             font-weight: 600;
         }}
 
@@ -194,6 +272,14 @@ def inject_custom_css() -> None:
             padding: 1rem 1.2rem;
             box-shadow: 0 2px 10px rgba(11, 19, 43, 0.05);
         }}
+        .crop-card {{
+            background-color: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-radius: 8px;
+            padding: 0.65rem;
+            margin-bottom: 0.75rem;
+            box-shadow: 0 2px 6px rgba(11, 19, 43, 0.04);
+        }}
 
         /* Buttons */
         .stButton > button[kind="primary"] {{
@@ -245,6 +331,12 @@ def load_evaluation_metrics(metrics_path_str: str) -> Optional[Dict[str, Any]]:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+@st.cache_data(show_spinner=False)
+def get_cached_dataset_summary(report_path_str: str) -> Dict[str, Any]:
+    """Load dataset split summary with verified fallback when processed/ is absent."""
+    return load_dataset_summary(Path(report_path_str))
 
 
 def _generate_synthetic_sample(sample_key: str) -> bytes:
@@ -374,14 +466,14 @@ def display_image_responsive(container: Any, image_rgb: np.ndarray, caption: str
 
 
 def build_detections_dataframe(analysis: FrameAnalysis) -> pd.DataFrame:
-    """Convert FrameAnalysis detections into a clean tabular DataFrame."""
+    """Convert FrameAnalysis detections into a clean tabular DataFrame with visual metrics."""
     columns = [
         "ID",
         "Defect Class",
         "Severity",
         "Confidence",
-        "Area Ratio",
-        "Diagonal Ratio",
+        "Visual Metric",
+        "Risk Rationale",
         "BBox [x1, y1, x2, y2]",
         "Recommended Action",
     ]
@@ -396,8 +488,8 @@ def build_detections_dataframe(analysis: FrameAnalysis) -> pd.DataFrame:
                 "Defect Class": det.class_name,
                 "Severity": det.severity,
                 "Confidence": round(det.confidence, 4),
-                "Area Ratio": round(det.area_ratio, 6),
-                "Diagonal Ratio": round(det.diagonal_ratio, 6),
+                "Visual Metric": det.visual_metric or f"Area: {det.area_ratio * 100:.1f}%",
+                "Risk Rationale": det.risk_rationale or det.recommended_action,
                 "BBox [x1, y1, x2, y2]": ", ".join(f"{v:.1f}" for v in det.bbox_xyxy),
                 "Recommended Action": det.recommended_action,
             }
@@ -413,6 +505,7 @@ def build_json_report(
     iou_threshold: float,
     imgsz: int,
     elapsed_ms: float,
+    augmentation_meta: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Serialize inspection telemetry and detections into formatted JSON."""
     payload = {
@@ -424,6 +517,7 @@ def build_json_report(
             "iou_threshold": iou_threshold,
             "imgsz": imgsz,
             "inference_time_ms": round(elapsed_ms, 2),
+            "augmentation": augmentation_meta or {"mode": "None (Original)", "applied": False},
         },
         "summary": {
             "total_defects": analysis.total_defects,
@@ -446,19 +540,34 @@ def run_cached_inspection(
     iou_threshold: float,
     imgsz: int,
     draw_hud: bool,
-) -> Dict[str, Any]:
-    """Run inspection and cache the latest result in session_state to avoid redundant reruns."""
+    augmentation_mode: str = "None (Original)",
+) -> Tuple[Dict[str, Any], bool]:
+    """Run inspection (with optional Objective 4 augmentation) and cache latest result.
+
+    Returns:
+        Tuple of (result_dict, ran_fresh_inference).
+    """
     img_hash = hashlib.sha256(raw_bytes).hexdigest()[:16]
-    cache_key = (img_hash, filename, conf_threshold, iou_threshold, imgsz, draw_hud)
+    cache_key = (
+        img_hash,
+        filename,
+        conf_threshold,
+        iou_threshold,
+        imgsz,
+        draw_hud,
+        augmentation_mode,
+    )
 
     cached = st.session_state.get("last_inspection")
     if cached and cached.get("cache_key") == cache_key:
-        return cached
+        return cached, False
 
-    image_bgr = decode_bytes_to_bgr(raw_bytes)
+    orig_bgr = decode_bytes_to_bgr(raw_bytes)
+    input_bgr, aug_meta = apply_robustness_augmentation(orig_bgr, augmentation_mode, seed=42)
+
     t0 = time.perf_counter()
     analysis, annotated_bgr, annotated_jpeg = service.inspect(
-        source=image_bgr,
+        source=input_bgr,
         conf_threshold=conf_threshold,
         iou_threshold=iou_threshold,
         draw_hud=draw_hud,
@@ -466,12 +575,12 @@ def run_cached_inspection(
         hud_title="RAIL-VISION",
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    crops = service.extract_crops(image_bgr, analysis, padding=12)
+    crops = service.extract_crops(input_bgr, analysis, padding=12)
 
     result = {
         "cache_key": cache_key,
         "filename": filename,
-        "image_bgr": image_bgr,
+        "image_bgr": input_bgr,
         "annotated_bgr": annotated_bgr,
         "annotated_jpeg": annotated_jpeg,
         "analysis": analysis,
@@ -480,17 +589,98 @@ def run_cached_inspection(
         "imgsz": imgsz,
         "conf_threshold": conf_threshold,
         "iou_threshold": iou_threshold,
+        "augmentation_meta": aug_meta,
     }
     st.session_state["last_inspection"] = result
-    return result
+    return result, True
+
+
+def trigger_smooth_scroll_to_results() -> None:
+    """Smoothly scroll parent viewport to the #inspection-results anchor."""
+    components.html(
+        """
+        <script>
+        setTimeout(() => {
+            const target = window.parent.document.getElementById('inspection-results');
+            if (target) {
+                target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+        }, 120);
+        </script>
+        """,
+        height=0,
+    )
+
+
+# ------------------------------------------------------------------------------
+# Modal Diagnostic Dialog
+# ------------------------------------------------------------------------------
+
+def _render_diagnostic_modal_body(result: Dict[str, Any]) -> None:
+    """Shared body for Detailed Defect & Risk Assessment dialog or inline fallback."""
+    analysis: FrameAnalysis = result["analysis"]
+    risk_level = analysis.overall_risk_level
+    risk_color = SEVERITY_COLORS.get(risk_level, "#10B981")
+    aug_meta = result.get("augmentation_meta", {})
+
+    st.markdown(
+        f"**File:** {result['filename']} &nbsp;|&nbsp; "
+        f"**TRI:** {analysis.track_risk_index:.1f}/100 &nbsp;|&nbsp; "
+        f'<span class="severity-badge" style="background-color:{risk_color};">{risk_level}</span> &nbsp;|&nbsp; '
+        f"**Condition:** {aug_meta.get('mode', 'None (Original)')}",
+        unsafe_allow_html=True,
+    )
+
+    display_image_responsive(
+        st,
+        bgr_to_rgb(result["annotated_bgr"]),
+        f"Annotated Diagnostic Overlay — {result['filename']}",
+    )
+
+    st.markdown(
+        f"""
+        <div class="action-banner" style="background-color:{SEVERITY_BG_COLORS.get(risk_level, '#ECFDF5')}; border-left-color:{risk_color}; color:{NAVY};">
+            <strong>Dispatch Recommendation:</strong> {analysis.recommended_action}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if analysis.detections:
+        st.markdown("**Class-Specific Visual Risk Breakdown**")
+        for idx, det in enumerate(analysis.detections, start=1):
+            sev_clr = SEVERITY_COLORS.get(det.severity, "#D97706")
+            st.markdown(
+                f"{idx}. **{det.class_name}** "
+                f'<span class="severity-badge" style="background-color:{sev_clr}; font-size:0.74rem; padding:0.12rem 0.5rem;">{det.severity}</span> '
+                f"— {det.visual_metric} — _{det.risk_rationale}_",
+                unsafe_allow_html=True,
+            )
+    else:
+        st.success("Nominal track clearance: no defects detected above confidence threshold.")
+
+
+if hasattr(st, "dialog"):
+    @st.dialog("Detailed Defect & Risk Assessment", width="large")
+    def open_diagnostic_dialog(result: Dict[str, Any]) -> None:
+        """Render full diagnostic popup modal."""
+        _render_diagnostic_modal_body(result)
+else:
+    def open_diagnostic_dialog(result: Dict[str, Any]) -> None:
+        """Fallback inline expander when st.dialog is unavailable."""
+        with st.expander("Detailed Defect & Risk Assessment", expanded=True):
+            _render_diagnostic_modal_body(result)
 
 
 # ------------------------------------------------------------------------------
 # UI Sections
 # ------------------------------------------------------------------------------
 
-def render_sidebar(service: InferenceService, classes_cfg: ClassesConfig) -> Tuple[float, float, int, bool]:
-    """Render inference controls and taxonomy reference in the sidebar."""
+def render_sidebar(
+    service: InferenceService,
+    classes_cfg: ClassesConfig,
+) -> Tuple[float, float, int, bool, str]:
+    """Render inference controls, Objective 4 augmentation selector, and dark pills."""
     with st.sidebar:
         st.markdown("### Inspection Controls")
 
@@ -500,6 +690,13 @@ def render_sidebar(service: InferenceService, classes_cfg: ClassesConfig) -> Tup
             help="Uses 416px inference resolution for faster CPU execution. Disable for 640px full resolution.",
         )
         imgsz = 416 if fast_demo_mode else 640
+
+        aug_mode = st.selectbox(
+            "Augmentation & Robustness Test (Objective 4)",
+            options=AUGMENTATION_OPTIONS,
+            index=0,
+            help="Simulate real-world aerial inspection conditions prior to YOLO inference.",
+        )
 
         conf_threshold = st.slider(
             "Confidence Threshold",
@@ -521,29 +718,72 @@ def render_sidebar(service: InferenceService, classes_cfg: ClassesConfig) -> Tup
         st.markdown("### Runtime Status")
         weights_ready = MODEL_PATH.exists() and service.model is not None
         weights_label = "best.pt (Active)" if weights_ready else "Fallback / Mock"
-        st.markdown(f"**Weights:** `{weights_label}`")
-        st.markdown(f"**Input Resolution:** `{imgsz} x {imgsz}`")
-        st.markdown(f"**Defect Classes:** `{len(classes_cfg.classes)}`")
+        st.markdown(
+            f'<div class="sidebar-row"><span>Weights</span>'
+            f'<span class="sidebar-pill">{weights_label}</span></div>'
+            f'<div class="sidebar-row"><span>Input Resolution</span>'
+            f'<span class="sidebar-pill">{imgsz} x {imgsz}</span></div>'
+            f'<div class="sidebar-row"><span>Defect Classes</span>'
+            f'<span class="sidebar-pill">{len(classes_cfg.classes)}</span></div>',
+            unsafe_allow_html=True,
+        )
 
         st.markdown("---")
         st.markdown("### Canonical Classes")
-        for idx, cname in classes_cfg.classes.items():
-            st.markdown(f"- `{idx}`: `{cname}`")
+        class_rows_html = "".join(
+            f'<div class="sidebar-row">'
+            f'<span class="sidebar-pill">{idx}</span>'
+            f'<span class="sidebar-pill">{cname}</span>'
+            f"</div>"
+            for idx, cname in classes_cfg.classes.items()
+        )
+        st.markdown(class_rows_html, unsafe_allow_html=True)
 
-    return conf_threshold, iou_threshold, imgsz, draw_hud
+    return conf_threshold, iou_threshold, imgsz, draw_hud, aug_mode
 
 
-def render_model_metrics_card(metrics_data: Optional[Dict[str, Any]]) -> None:
-    """Render clean Model & Evaluation Metrics summary card."""
+def render_dataset_and_evaluation_section(
+    metrics_data: Optional[Dict[str, Any]],
+    dataset_summary: Dict[str, Any],
+) -> None:
+    """Render harmonized dataset stats, Objective 4 augmentations, and evaluation metrics."""
+    st.markdown('<div class="section-title">Harmonized Dataset & Augmentation Profile</div>', unsafe_allow_html=True)
+
+    d1, d2, d3, d4 = st.columns(4)
+    with d1:
+        st.metric("Total Harmonized Images", f"{dataset_summary['total_processed_images']:,}")
+    with d2:
+        st.metric("Original Track Frames", f"{dataset_summary['original_images']:,}")
+    with d3:
+        st.metric("Augmented Train Frames", f"{dataset_summary['augmented_sample_count']:,}")
+    with d4:
+        st.metric("Augmentation Transforms", f"{len(dataset_summary['augmentation_types'])}")
+
+    c_splits, c_augs = st.columns([3, 2])
+    with c_splits:
+        split_df = pd.DataFrame(format_dataset_split_rows(dataset_summary))
+        st.dataframe(split_df, use_container_width=True, hide_index=True)
+    with c_augs:
+        aug_bullets = "".join(f"<li>{name}</li>" for name in dataset_summary["augmentation_types"])
+        st.markdown(
+            f"""
+            <div class="metrics-card">
+                <strong>Objective 4 Robustness Augmentations</strong>
+                <ul style="margin:0.45rem 0 0 1.1rem; padding:0;">
+                    {aug_bullets}
+                </ul>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
     st.markdown('<div class="section-title">Model & Evaluation Summary</div>', unsafe_allow_html=True)
-
     if not metrics_data:
         st.info("Evaluation report (`backend/models/evaluation_metrics.json`) is not available.")
         return
 
     metrics = metrics_data.get("metrics", {})
     train_params = metrics_data.get("training_parameters", {})
-    per_class = metrics.get("per_class_map", {})
 
     col1, col2, col3, col4, col5 = st.columns(5)
     with col1:
@@ -557,31 +797,32 @@ def render_model_metrics_card(metrics_data: Optional[Dict[str, Any]]) -> None:
     with col5:
         st.metric("Recall", f"{metrics.get('recall', 0.0):.4f}")
 
-    with st.expander("Per-Class mAP & Training Configuration", expanded=False):
-        c_left, c_right = st.columns([3, 2])
-        with c_left:
-            if per_class:
-                cls_df = pd.DataFrame(
-                    [{"Defect Class": k, "mAP@50-95": round(float(v), 4)} for k, v in per_class.items()]
-                )
-                st.dataframe(cls_df, use_container_width=True, hide_index=True)
-        with c_right:
-            st.markdown(
-                f"""
-                <div class="metrics-card">
-                    <strong>Checkpoint:</strong> <code>backend/models/best.pt</code><br/>
-                    <strong>Training Epochs:</strong> {train_params.get("epochs", "-")}<br/>
-                    <strong>Train Image Size:</strong> {train_params.get("imgsz", "-")} px<br/>
-                    <strong>Batch Size:</strong> {train_params.get("batch", "-")}<br/>
-                    <strong>Evaluation Status:</strong> <code>{metrics_data.get("status", "unknown")}</code>
-                </div>
-                """,
-                unsafe_allow_html=True,
+    eval_rows = format_per_class_evaluation(metrics_data, dataset_summary)
+    c_left, c_right = st.columns([3, 2])
+    with c_left:
+        if eval_rows:
+            st.dataframe(pd.DataFrame(eval_rows), use_container_width=True, hide_index=True)
+            st.caption(
+                "Classes with zero test instances are explicitly marked as "
+                "`N/A (0 test samples)` instead of propagating aggregate mAP50-95."
             )
+    with c_right:
+        st.markdown(
+            f"""
+            <div class="metrics-card">
+                <strong>Checkpoint:</strong> <code>backend/models/best.pt</code><br/>
+                <strong>Training Epochs:</strong> {train_params.get("epochs", "-")}<br/>
+                <strong>Train Image Size:</strong> {train_params.get("imgsz", "-")} px<br/>
+                <strong>Batch Size:</strong> {train_params.get("batch", "-")}<br/>
+                <strong>Evaluation Status:</strong> <code>{metrics_data.get("status", "unknown")}</code>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
 
 def render_inspection_results(result: Dict[str, Any]) -> None:
-    """Render KPI metrics, side-by-side images, defect table, crops, and exports."""
+    """Render summary banner, KPI metrics, visual comparison, defect table, crops, and exports."""
     analysis: FrameAnalysis = result["analysis"]
     image_bgr: np.ndarray = result["image_bgr"]
     annotated_bgr: np.ndarray = result["annotated_bgr"]
@@ -592,6 +833,7 @@ def render_inspection_results(result: Dict[str, Any]) -> None:
     imgsz: int = result["imgsz"]
     conf_threshold: float = result["conf_threshold"]
     iou_threshold: float = result["iou_threshold"]
+    aug_meta: Dict[str, Any] = result.get("augmentation_meta", {"mode": "None (Original)", "applied": False})
 
     risk_level = analysis.overall_risk_level
     risk_color = SEVERITY_COLORS.get(risk_level, "#10B981")
@@ -600,6 +842,37 @@ def render_inspection_results(result: Dict[str, Any]) -> None:
     high_cnt = analysis.counts_by_severity.get("HIGH", 0)
     med_cnt = analysis.counts_by_severity.get("MEDIUM", 0)
     low_cnt = analysis.counts_by_severity.get("LOW", 0)
+
+    # Scroll target + Prominent Inspection Result Summary Banner
+    st.markdown('<div id="inspection-results"></div>', unsafe_allow_html=True)
+    aug_label = aug_meta.get("mode", "None (Original)")
+    aug_pill_text = f"Condition: {aug_label}" if aug_meta.get("applied") else "Condition: Original Frame"
+    st.markdown(
+        f"""
+        <div class="result-summary-banner">
+            <div class="result-summary-top">
+                <div>
+                    <div style="font-size:0.78rem; text-transform:uppercase; letter-spacing:0.06em; color:#CBD5E1;">
+                        Inspection Result Summary
+                    </div>
+                    <div style="font-size:1.12rem; font-weight:700; margin-top:0.15rem;">
+                        {filename} &nbsp;&bull;&nbsp; {analysis.total_defects} Defect(s) &nbsp;&bull;&nbsp; TRI {analysis.track_risk_index:.1f}/100
+                    </div>
+                </div>
+                <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                    <span class="aug-badge">{aug_pill_text}</span>
+                    <span class="severity-badge" style="background-color:{risk_color};">{risk_level} RISK</span>
+                </div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    _, popup_col = st.columns([3, 1])
+    with popup_col:
+        if st.button("View Full Diagnostic Popup", type="primary", use_container_width=True):
+            open_diagnostic_dialog(result)
 
     # 1. KPI Strip
     k1, k2, k3, k4, k5 = st.columns(5)
@@ -672,11 +945,16 @@ def render_inspection_results(result: Dict[str, Any]) -> None:
         unsafe_allow_html=True,
     )
 
-    # 2. Visual Comparison: Original vs Annotated
+    # 2. Visual Comparison: Input vs Annotated
     st.markdown('<div class="section-title">Visual Inspection Overlay</div>', unsafe_allow_html=True)
     col_orig, col_ann = st.columns(2)
+    input_caption = (
+        f"Input Frame ({aug_label}) — {filename}"
+        if aug_meta.get("applied")
+        else f"Original Frame — {filename}"
+    )
     with col_orig:
-        display_image_responsive(col_orig, bgr_to_rgb(image_bgr), f"Original Frame — {filename}")
+        display_image_responsive(col_orig, bgr_to_rgb(image_bgr), input_caption)
     with col_ann:
         display_image_responsive(col_ann, bgr_to_rgb(annotated_bgr), f"Annotated Inspection — {filename}")
 
@@ -691,6 +969,7 @@ def render_inspection_results(result: Dict[str, Any]) -> None:
         iou_threshold=iou_threshold,
         imgsz=imgsz,
         elapsed_ms=elapsed_ms,
+        augmentation_meta=aug_meta,
     )
     csv_report = df_defects.to_csv(index=False)
 
@@ -721,15 +1000,15 @@ def render_inspection_results(result: Dict[str, Any]) -> None:
             use_container_width=True,
         )
 
-    # 3. Defect Table & Extracted Crops
-    st.markdown('<div class="section-title">Detected Defects & Localized Crops</div>', unsafe_allow_html=True)
+    # 3. Defect Table & Extracted Crops (Objective 3 Visual Metrics + Rationale)
+    st.markdown('<div class="section-title">Detected Defects & Class-Specific Visual Risk</div>', unsafe_allow_html=True)
     if analysis.total_defects == 0:
         st.success("No track defects detected above the current confidence threshold.")
     else:
         st.dataframe(df_defects, use_container_width=True, hide_index=True)
 
         if crops:
-            st.markdown("**Extracted Defect Crops**")
+            st.markdown("**Extracted Defect Crops & Visual Risk Cards**")
             cols_per_row = 4
             for start_idx in range(0, len(crops), cols_per_row):
                 row_cols = st.columns(cols_per_row)
@@ -737,15 +1016,18 @@ def render_inspection_results(result: Dict[str, Any]) -> None:
                     with row_cols[offset]:
                         badge_clr = SEVERITY_COLORS.get(det.severity, "#D97706")
                         st.markdown(
+                            f'<div class="crop-card">'
                             f'<span class="severity-badge" style="background-color:{badge_clr}; '
                             f'font-size:0.72rem; padding:0.15rem 0.5rem;">{det.severity}</span> '
-                            f'<strong>{det.class_name}</strong> ({det.confidence:.2f})',
+                            f'<strong>{det.class_name}</strong> ({det.confidence:.2f})<br/>'
+                            f'<span style="font-size:0.78rem; color:{NAVY}; font-weight:600;">{det.visual_metric}</span>'
+                            f"</div>",
                             unsafe_allow_html=True,
                         )
                         display_image_responsive(
                             row_cols[offset],
                             bgr_to_rgb(crop_bgr),
-                            f"Area: {det.area_ratio:.4f} | Diag: {det.diagonal_ratio:.4f}",
+                            det.risk_rationale or f"Area: {det.area_ratio:.4f}",
                         )
 
 
@@ -758,6 +1040,7 @@ def main() -> None:
 
     service, classes_cfg = get_cached_resources()
     metrics_data = load_evaluation_metrics(str(METRICS_PATH))
+    dataset_summary = get_cached_dataset_summary(str(DATASET_REPORT_PATH))
     demo_samples = list_demo_samples(str(DEMO_SAMPLES_DIR))
 
     st.markdown(
@@ -765,21 +1048,22 @@ def main() -> None:
         <div class="hero-banner">
             <div class="hero-title">AI-Based Multi-Defect Railway Monitoring & Severity Assessment</div>
             <p class="hero-subtitle">
-                YOLO-Based Drone Vision Pipeline &nbsp;|&nbsp;
-                <span class="hero-accent">Deterministic Severity Scoring &amp; Track Risk Index (TRI)</span>
+                YOLOv11 Drone Vision Pipeline &nbsp;|&nbsp;
+                <span class="hero-accent">Class-Specific Visual Risk Scoring &amp; Track Risk Index (TRI)</span>
             </p>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    conf_threshold, iou_threshold, imgsz, draw_hud = render_sidebar(service, classes_cfg)
+    conf_threshold, iou_threshold, imgsz, draw_hud, aug_mode = render_sidebar(service, classes_cfg)
 
-    # Input Mode Tabs: Pre-loaded Samples vs. Image Upload
-    tab_samples, tab_upload = st.tabs(["Pre-loaded Sample Images", "Upload Track Image"])
+    # Top-level Navigation Tabs
+    tab_samples, tab_upload, tab_eval = st.tabs(
+        ["Pre-loaded Sample Images", "Upload Track Image", "Dataset & Evaluation"]
+    )
 
-    selected_bytes: Optional[bytes] = None
-    selected_filename: Optional[str] = None
+    user_triggered_action = False
 
     with tab_samples:
         st.caption(
@@ -811,6 +1095,7 @@ def main() -> None:
                                 "filename": sample["filename"],
                                 "mode": "sample",
                             }
+                            user_triggered_action = True
 
     with tab_upload:
         uploaded_file = st.file_uploader(
@@ -828,14 +1113,19 @@ def main() -> None:
                     "filename": uploaded_file.name,
                     "mode": "upload",
                 }
+                user_triggered_action = True
             elif st.button("Re-inspect Uploaded Image", type="primary"):
                 st.session_state["active_source"] = {
                     "bytes": raw_upload,
                     "filename": uploaded_file.name,
                     "mode": "upload",
                 }
+                user_triggered_action = True
 
-    # Auto-load first sample on initial cold start for immediate visual feedback
+    with tab_eval:
+        render_dataset_and_evaluation_section(metrics_data, dataset_summary)
+
+    # Auto-load first sample on initial cold start without jumping viewport on load
     if "active_source" not in st.session_state and demo_samples:
         first_sample = demo_samples[0]
         st.session_state["active_source"] = {
@@ -848,11 +1138,9 @@ def main() -> None:
     if active:
         selected_bytes = active["bytes"]
         selected_filename = active["filename"]
-
-    if selected_bytes and selected_filename:
         try:
-            with st.spinner("Running YOLO defect detection & severity assessment..."):
-                inspection_result = run_cached_inspection(
+            with st.spinner("Running YOLOv11 defect detection & severity profiling..."):
+                inspection_result, ran_fresh = run_cached_inspection(
                     service=service,
                     raw_bytes=selected_bytes,
                     filename=selected_filename,
@@ -860,12 +1148,22 @@ def main() -> None:
                     iou_threshold=iou_threshold,
                     imgsz=imgsz,
                     draw_hud=draw_hud,
+                    augmentation_mode=aug_mode,
                 )
+
+            if user_triggered_action or (ran_fresh and st.session_state.get("has_initialized", False)):
+                analysis = inspection_result["analysis"]
+                st.toast(
+                    f"Inspection complete: {analysis.total_defects} defect(s) found | "
+                    f"TRI: {analysis.track_risk_index:.1f}/100 ({analysis.overall_risk_level})",
+                    icon="✅",
+                )
+                trigger_smooth_scroll_to_results()
+
+            st.session_state["has_initialized"] = True
             render_inspection_results(inspection_result)
         except Exception as exc:
             st.error(f"Inspection failed for `{selected_filename}`: {exc}")
-
-    render_model_metrics_card(metrics_data)
 
 
 if __name__ == "__main__":

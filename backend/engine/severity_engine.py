@@ -47,6 +47,9 @@ class DefectDetection:
     severity: str           # "LOW" | "MEDIUM" | "HIGH"
     color_hex: str          # Hexadecimal color for UI and overlay rendering
     recommended_action: str
+    aspect_ratio: float = 1.0
+    visual_metric: str = ""
+    risk_rationale: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert detection instance to a serializable dictionary."""
@@ -96,6 +99,86 @@ class SeverityEngine:
         area_ratio = round(w * h, 6)
         diagonal_ratio = round(math.hypot(w, h), 6)
         return w, h, area_ratio, diagonal_ratio
+
+    def _classify_visual_risk(
+        self,
+        cname: str,
+        w: float,
+        h: float,
+        area_ratio: float,
+        diagonal_ratio: float,
+        conf: float,
+        cluster_count: int,
+    ) -> Tuple[SeverityLevel, float, str, str]:
+        """Evaluate class-specific visual risk characteristics and build concise metrics."""
+        max_span = max(w, h)
+        min_span = max(1e-4, min(w, h))
+        aspect_ratio = round(max_span / min_span, 2)
+        area_pct = area_ratio * 100.0
+        diag_pct = diagonal_ratio * 100.0
+        span_pct = max_span * 100.0
+
+        if cname == "obstacle":
+            sev_level = SeverityLevel.HIGH
+            visual_metric = f"Clearance Area: {area_pct:.1f}% | Span: {span_pct:.1f}%"
+            risk_rationale = (
+                f"Mandatory HIGH clearance hazard: obstruction spans {span_pct:.1f}% "
+                f"({area_pct:.1f}% area, {conf:.0%} conf)."
+            )
+        elif cname == "rail_crack":
+            base_sev = self.config.evaluate_severity(cname, diagonal_ratio)
+            if diagonal_ratio > 0.08 or (max_span >= 0.06 and aspect_ratio >= 3.5 and conf >= 0.40):
+                sev_level = SeverityLevel.HIGH
+            elif base_sev == SeverityLevel.MEDIUM or (aspect_ratio >= 2.5 and max_span >= 0.025 and conf >= 0.35):
+                sev_level = SeverityLevel.MEDIUM
+            else:
+                sev_level = SeverityLevel.LOW
+            visual_metric = f"Crack Span: {diag_pct:.1f}% | Aspect: {aspect_ratio:.1f}x"
+            risk_rationale = (
+                f"{sev_level.value.title()} crack risk: {diag_pct:.1f}% diagonal span, "
+                f"{aspect_ratio:.1f}x elongation, {conf:.0%} conf."
+            )
+        elif cname == "rail_corrosion":
+            base_sev = self.config.evaluate_severity(cname, area_ratio)
+            if area_ratio > 0.15 or (area_ratio >= 0.135 and conf >= 0.75):
+                sev_level = SeverityLevel.HIGH
+            elif base_sev == SeverityLevel.MEDIUM:
+                sev_level = SeverityLevel.MEDIUM
+            else:
+                sev_level = SeverityLevel.LOW
+            visual_metric = f"Surface Area: {area_pct:.1f}% | Span: {span_pct:.1f}%"
+            risk_rationale = (
+                f"{sev_level.value.title()} oxidation risk: {area_pct:.1f}% corroded surface coverage "
+                f"({span_pct:.1f}% max span, {conf:.0%} conf)."
+            )
+        elif cname == "missing_fastener":
+            base_sev = self.config.evaluate_severity(cname, cluster_count)
+            if base_sev == SeverityLevel.LOW and area_ratio >= 0.10 and conf >= 0.75:
+                sev_level = SeverityLevel.MEDIUM
+            else:
+                sev_level = base_sev
+            visual_metric = f"Cluster: {cluster_count} | Scale: {area_pct:.1f}% | Conf: {conf:.0%}"
+            risk_rationale = (
+                f"{sev_level.value.title()} fastener structural impact "
+                f"({cluster_count} missing in frame, {area_pct:.1f}% scale, {conf:.0%} conf)."
+            )
+        elif cname == "sleeper_misalignment":
+            base_sev = self.config.evaluate_severity(cname, cluster_count)
+            if base_sev == SeverityLevel.LOW and (max_span >= 0.45 or area_ratio >= 0.15):
+                sev_level = SeverityLevel.MEDIUM
+            else:
+                sev_level = base_sev
+            visual_metric = f"Aligned Span: {span_pct:.1f}% | Area: {area_pct:.1f}% | Count: {cluster_count}"
+            risk_rationale = (
+                f"{sev_level.value.title()} sleeper displacement "
+                f"({cluster_count} in frame, {span_pct:.1f}% span, {area_pct:.1f}% area)."
+            )
+        else:
+            sev_level = SeverityLevel.LOW
+            visual_metric = f"Area: {area_pct:.1f}% | Span: {span_pct:.1f}%"
+            risk_rationale = f"Low general anomaly ({area_pct:.1f}% area, {conf:.0%} conf)."
+
+        return sev_level, aspect_ratio, visual_metric, risk_rationale
 
     def evaluate_detections(
         self,
@@ -181,23 +264,17 @@ class SeverityEngine:
 
         for cid, cname, conf, b_xyxy, b_norm in parsed_items:
             w, h, area_ratio, diagonal_ratio = self.compute_geometry(b_norm)
+            cluster_count = frame_counts_by_canonical.get(cname, 1)
 
-            # Evaluate severity according to canonical rules
-            if cname == "obstacle":
-                # Mandatory HIGH
-                sev_level = SeverityLevel.HIGH
-            elif cname in ("missing_fastener", "sleeper_misalignment"):
-                # Count-based escalation based on frame occurrence
-                cluster_count = frame_counts_by_canonical[cname]
-                sev_level = self.config.evaluate_severity(cname, cluster_count)
-            elif cname == "rail_crack":
-                # Geometric metric: diagonal_ratio
-                sev_level = self.config.evaluate_severity(cname, diagonal_ratio)
-            elif cname == "rail_corrosion":
-                # Geometric metric: area_ratio
-                sev_level = self.config.evaluate_severity(cname, area_ratio)
-            else:
-                sev_level = SeverityLevel.LOW
+            sev_level, aspect_ratio, visual_metric, risk_rationale = self._classify_visual_risk(
+                cname=cname,
+                w=w,
+                h=h,
+                area_ratio=area_ratio,
+                diagonal_ratio=diagonal_ratio,
+                conf=conf,
+                cluster_count=cluster_count,
+            )
 
             sev_str = sev_level.value
             color_hex = self.config.get_severity_color(sev_level)
@@ -217,6 +294,9 @@ class SeverityEngine:
                     severity=sev_str,
                     color_hex=color_hex,
                     recommended_action=action,
+                    aspect_ratio=aspect_ratio,
+                    visual_metric=visual_metric,
+                    risk_rationale=risk_rationale,
                 )
             )
 
