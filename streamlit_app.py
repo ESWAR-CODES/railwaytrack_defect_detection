@@ -465,6 +465,57 @@ def display_image_responsive(container: Any, image_rgb: np.ndarray, caption: str
         container.image(image_rgb, caption=caption)
 
 
+def _get_det_field(det: Any, field: str, default: Any = None) -> Any:
+    """Safely read a detection attribute from a dataclass, Pydantic model, or dict."""
+    if isinstance(det, dict):
+        return det.get(field, default)
+    return getattr(det, field, default)
+
+
+def _extract_det_display_fields(det: Any) -> Dict[str, Any]:
+    """Extract normalized display fields for a detection with safe fallbacks."""
+    class_name = str(_get_det_field(det, "class_name", "defect") or "defect")
+    severity = str(_get_det_field(det, "severity", "LOW") or "LOW")
+    confidence = float(_get_det_field(det, "confidence", 0.0) or 0.0)
+    area_ratio = float(_get_det_field(det, "area_ratio", 0.0) or 0.0)
+    diagonal_ratio = float(_get_det_field(det, "diagonal_ratio", 0.0) or 0.0)
+    bbox_xyxy = _get_det_field(det, "bbox_xyxy", []) or []
+    bbox_norm = _get_det_field(det, "bbox_norm", []) or []
+    recommended_action = str(_get_det_field(det, "recommended_action", "") or "")
+
+    raw_aspect = _get_det_field(det, "aspect_ratio", None)
+    if raw_aspect is None and len(bbox_norm) >= 4:
+        bw = float(bbox_norm[2] or 0.0)
+        bh = float(bbox_norm[3] or 0.0)
+        aspect_ratio = round(max(bw, bh) / max(1e-4, min(bw, bh)), 2) if (bw > 0 or bh > 0) else 1.0
+    else:
+        aspect_ratio = float(raw_aspect) if raw_aspect is not None else 1.0
+
+    raw_visual_metric = _get_det_field(det, "visual_metric", None)
+    if raw_visual_metric:
+        visual_metric = str(raw_visual_metric)
+    elif area_ratio > 0.0 or diagonal_ratio > 0.0:
+        visual_metric = f"Area: {area_ratio * 100:.1f}% | Diag: {diagonal_ratio * 100:.1f}%"
+    else:
+        visual_metric = ""
+
+    raw_rationale = _get_det_field(det, "risk_rationale", None)
+    risk_rationale = str(raw_rationale) if raw_rationale else recommended_action
+
+    return {
+        "class_name": class_name,
+        "severity": severity,
+        "confidence": confidence,
+        "area_ratio": area_ratio,
+        "diagonal_ratio": diagonal_ratio,
+        "aspect_ratio": aspect_ratio,
+        "bbox_xyxy": bbox_xyxy,
+        "visual_metric": visual_metric,
+        "risk_rationale": risk_rationale,
+        "recommended_action": recommended_action,
+    }
+
+
 def build_detections_dataframe(analysis: FrameAnalysis) -> pd.DataFrame:
     """Convert FrameAnalysis detections into a clean tabular DataFrame with visual metrics."""
     columns = [
@@ -482,16 +533,17 @@ def build_detections_dataframe(analysis: FrameAnalysis) -> pd.DataFrame:
 
     rows = []
     for idx, det in enumerate(analysis.detections, start=1):
+        info = _extract_det_display_fields(det)
         rows.append(
             {
                 "ID": idx,
-                "Defect Class": det.class_name,
-                "Severity": det.severity,
-                "Confidence": round(det.confidence, 4),
-                "Visual Metric": det.visual_metric or f"Area: {det.area_ratio * 100:.1f}%",
-                "Risk Rationale": det.risk_rationale or det.recommended_action,
-                "BBox [x1, y1, x2, y2]": ", ".join(f"{v:.1f}" for v in det.bbox_xyxy),
-                "Recommended Action": det.recommended_action,
+                "Defect Class": info["class_name"],
+                "Severity": info["severity"],
+                "Confidence": round(info["confidence"], 4),
+                "Visual Metric": info["visual_metric"] or f"Aspect: {info['aspect_ratio']:.1f}x",
+                "Risk Rationale": info["risk_rationale"] or "N/A",
+                "BBox [x1, y1, x2, y2]": ", ".join(f"{float(v):.1f}" for v in info["bbox_xyxy"]),
+                "Recommended Action": info["recommended_action"],
             }
         )
     return pd.DataFrame(rows, columns=columns)
@@ -527,7 +579,10 @@ def build_json_report(
             "counts_by_class": analysis.counts_by_class,
             "recommended_action": analysis.recommended_action,
         },
-        "detections": [d.to_dict() for d in analysis.detections],
+        "detections": [
+            d.to_dict() if hasattr(d, "to_dict") else (dict(d) if isinstance(d, dict) else _extract_det_display_fields(d))
+            for d in analysis.detections
+        ],
     }
     return json.dumps(payload, indent=2)
 
@@ -549,6 +604,7 @@ def run_cached_inspection(
     """
     img_hash = hashlib.sha256(raw_bytes).hexdigest()[:16]
     cache_key = (
+        "v2",
         img_hash,
         filename,
         conf_threshold,
@@ -649,13 +705,18 @@ def _render_diagnostic_modal_body(result: Dict[str, Any]) -> None:
     if analysis.detections:
         st.markdown("**Class-Specific Visual Risk Breakdown**")
         for idx, det in enumerate(analysis.detections, start=1):
-            sev_clr = SEVERITY_COLORS.get(det.severity, "#D97706")
-            st.markdown(
-                f"{idx}. **{det.class_name}** "
-                f'<span class="severity-badge" style="background-color:{sev_clr}; font-size:0.74rem; padding:0.12rem 0.5rem;">{det.severity}</span> '
-                f"— {det.visual_metric} — _{det.risk_rationale}_",
-                unsafe_allow_html=True,
-            )
+            info = _extract_det_display_fields(det)
+            sev_clr = SEVERITY_COLORS.get(info["severity"], "#D97706")
+            parts = [
+                f"{idx}. **{info['class_name']}** "
+                f'<span class="severity-badge" style="background-color:{sev_clr}; '
+                f'font-size:0.74rem; padding:0.12rem 0.5rem;">{info["severity"]}</span>'
+            ]
+            if info["visual_metric"]:
+                parts.append(info["visual_metric"])
+            if info["risk_rationale"]:
+                parts.append(f"_{info['risk_rationale']}_")
+            st.markdown(" — ".join(parts), unsafe_allow_html=True)
     else:
         st.success("Nominal track clearance: no defects detected above confidence threshold.")
 
@@ -1014,20 +1075,27 @@ def render_inspection_results(result: Dict[str, Any]) -> None:
                 row_cols = st.columns(cols_per_row)
                 for offset, (det, crop_bgr) in enumerate(crops[start_idx : start_idx + cols_per_row]):
                     with row_cols[offset]:
-                        badge_clr = SEVERITY_COLORS.get(det.severity, "#D97706")
+                        info = _extract_det_display_fields(det)
+                        badge_clr = SEVERITY_COLORS.get(info["severity"], "#D97706")
+                        metric_line = (
+                            f'<br/><span style="font-size:0.78rem; color:{NAVY}; font-weight:600;">'
+                            f"{info['visual_metric']}</span>"
+                            if info["visual_metric"]
+                            else ""
+                        )
                         st.markdown(
                             f'<div class="crop-card">'
                             f'<span class="severity-badge" style="background-color:{badge_clr}; '
-                            f'font-size:0.72rem; padding:0.15rem 0.5rem;">{det.severity}</span> '
-                            f'<strong>{det.class_name}</strong> ({det.confidence:.2f})<br/>'
-                            f'<span style="font-size:0.78rem; color:{NAVY}; font-weight:600;">{det.visual_metric}</span>'
+                            f'font-size:0.72rem; padding:0.15rem 0.5rem;">{info["severity"]}</span> '
+                            f'<strong>{info["class_name"]}</strong> ({info["confidence"]:.2f})'
+                            f"{metric_line}"
                             f"</div>",
                             unsafe_allow_html=True,
                         )
                         display_image_responsive(
                             row_cols[offset],
                             bgr_to_rgb(crop_bgr),
-                            det.risk_rationale or f"Area: {det.area_ratio:.4f}",
+                            info["risk_rationale"] or f"Area: {info['area_ratio']:.4f}",
                         )
 
 
