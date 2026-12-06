@@ -1,0 +1,33 @@
+{
+  "timestamp": "2026-11-22T11:00:45.633701",
+  "status": "trained_and_evaluated",
+  "model_path": "C:\\Users\\eswar\\OneDrive\\Desktop\\Railway-defect-detection\\backend\\models\\best.pt",
+  "device": "0",
+  "training_parameters": {
+    "model_name": "yolo11n.pt",
+    "dataset_yaml": "C:\\Users\\eswar\\OneDrive\\Desktop\\Railway-defect-detection\\backend\\configs\\railway_dataset.yaml",
+    "epochs": 20,
+    "batch": 4,
+    "imgsz": 512,
+    "device": "0",
+    "project": "C:\\Users\\eswar\\OneDrive\\Desktop\\Railway-defect-detection\\backend\\runs",
+    "name": "railway_yolo",
+    "models_dir": "C:\\Users\\eswar\\OneDrive\\Desktop\\Railway-defect-detection\\backend\\models",
+    "fraction": 1.0,
+    "seed": 42,
+    "dry_run": false
+  },
+  "metrics": {
+    "mAP50": 0.3979,
+    "mAP50_95": 0.1725,
+    "precision": 0.3421,
+    "recall": 0.4558,
+    "per_class_map": {
+      "rail_crack": 0.2176,
+      "missing_fastener": 0.1972,
+      "rail_corrosion": 0.1027,
+      "obstacle": 0.1725,
+      "sleeper_misalignment": 0.1725
+    }
+  }
+}

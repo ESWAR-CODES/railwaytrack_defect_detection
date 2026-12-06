@@ -17,6 +17,12 @@ backend/data/processed/**
 backend/data/samples/**
 !backend/data/samples/
 !backend/data/samples/**/.gitkeep
+
+!backend/data/demo_samples/
+!backend/data/demo_samples/*.jpg
+!backend/data/demo_samples/*.jpeg
+!backend/data/demo_samples/*.png
+!backend/data/demo_samples/*.webp
 # ------------------------------------------------------------------------------
 # Model Checkpoints & Weights
 # ------------------------------------------------------------------------------
@@ -31,6 +37,8 @@ wandb/
 *.onnx
 *.engine
 *.tflite
+!backend/models/best.pt
+!backend/models/evaluation_metrics.json
 backend/configs/resolved_*.yaml
 
 # ------------------------------------------------------------------------------

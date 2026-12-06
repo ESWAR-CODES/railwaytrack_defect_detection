@@ -44,6 +44,7 @@ class VisionAnnotator:
         analysis: FrameAnalysis,
         draw_hud: bool = True,
         inplace: bool = False,
+        hud_title: str = "MBU RAIL-VISION",
     ) -> np.ndarray:
         """Render defect bounding boxes, badges, and optional telemetry HUD on an image.
         
@@ -126,11 +127,16 @@ class VisionAnnotator:
 
         # 2. Render Telemetry HUD Bar
         if draw_hud and img_w >= 320 and img_h >= 120:
-            self._render_telemetry_hud(canvas, analysis)
+            self._render_telemetry_hud(canvas, analysis, hud_title=hud_title)
 
         return canvas
 
-    def _render_telemetry_hud(self, canvas: np.ndarray, analysis: FrameAnalysis) -> None:
+    def _render_telemetry_hud(
+        self,
+        canvas: np.ndarray,
+        analysis: FrameAnalysis,
+        hud_title: str = "MBU RAIL-VISION",
+    ) -> None:
         """Render semi-transparent telemetry header strip across the top of the frame."""
         img_h, img_w = canvas.shape[:2]
         hud_h = 36
@@ -146,7 +152,7 @@ class VisionAnnotator:
 
         # Left telemetry status text
         hud_text = (
-            f"MBU RAIL-VISION  |  DEFECTS: {analysis.total_defects}  |  "
+            f"{hud_title}  |  DEFECTS: {analysis.total_defects}  |  "
             f"TRI: {analysis.track_risk_index:.1f}/100"
         )
         cv2.putText(

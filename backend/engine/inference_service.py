@@ -109,6 +109,8 @@ class InferenceService:
         conf_threshold: float = 0.25,
         iou_threshold: float = 0.45,
         draw_hud: bool = True,
+        imgsz: int = 640,
+        hud_title: Optional[str] = None,
     ) -> Tuple[FrameAnalysis, np.ndarray, bytes]:
         """Execute end-to-end inspection: detection, severity analysis, overlay rendering, and JPEG encoding.
         
@@ -117,6 +119,8 @@ class InferenceService:
             conf_threshold: Confidence filtering cutoff.
             iou_threshold: NMS overlap cutoff.
             draw_hud: Whether to render the telemetry HUD banner.
+            imgsz: Inference input image size for YOLO prediction.
+            hud_title: Optional custom title for the telemetry HUD banner.
             
         Returns:
             Tuple of (FrameAnalysis, annotated_image_np, annotated_jpeg_bytes).
@@ -132,6 +136,7 @@ class InferenceService:
                     source=image,
                     conf=conf_threshold,
                     iou=iou_threshold,
+                    imgsz=imgsz,
                     verbose=False,
                 )
 
@@ -165,7 +170,10 @@ class InferenceService:
         analysis = self.severity_engine.evaluate_detections(raw_detections, image_shape=(img_h, img_w))
 
         # Render high-contrast visual annotations
-        annotated_img = self.annotator.annotate_frame(image, analysis, draw_hud=draw_hud)
+        annotate_kwargs: Dict[str, Any] = {"draw_hud": draw_hud}
+        if hud_title is not None:
+            annotate_kwargs["hud_title"] = hud_title
+        annotated_img = self.annotator.annotate_frame(image, analysis, **annotate_kwargs)
 
         # Encode to JPEG bytes
         success, encoded = cv2.imencode(".jpg", annotated_img, [cv2.IMWRITE_JPEG_QUALITY, 90])
