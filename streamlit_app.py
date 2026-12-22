@@ -35,12 +35,19 @@ from backend.engine.augmentations import (  # noqa: E402
 )
 from backend.engine.config_loader import ClassesConfig, load_classes_config  # noqa: E402
 from backend.engine.evaluation_formatter import (  # noqa: E402
+    format_ablation_rows,
+    format_baseline_comparison_rows,
     format_dataset_split_rows,
     format_per_class_evaluation,
+    load_benchmark_report,
     load_dataset_summary,
+    load_sleeper_localizer_metrics,
 )
 from backend.engine.inference_service import InferenceService  # noqa: E402
-from backend.engine.severity_engine import FrameAnalysis  # noqa: E402
+from backend.engine.severity_engine import (  # noqa: E402
+    SEVERITY_METHODOLOGY_NOTE,
+    FrameAnalysis,
+)
 
 # ------------------------------------------------------------------------------
 # Paths & Constants
@@ -48,6 +55,8 @@ from backend.engine.severity_engine import FrameAnalysis  # noqa: E402
 
 MODEL_PATH = ROOT_DIR / "backend" / "models" / "best.pt"
 METRICS_PATH = ROOT_DIR / "backend" / "models" / "evaluation_metrics.json"
+BENCHMARK_REPORT_PATH = ROOT_DIR / "backend" / "models" / "benchmark_report.json"
+SLEEPER_LOCALIZER_METRICS_PATH = ROOT_DIR / "backend" / "models" / "sleeper_localizer_metrics.json"
 DATASET_REPORT_PATH = ROOT_DIR / "backend" / "data" / "processed" / "dataset_report.json"
 DEMO_SAMPLES_DIR = ROOT_DIR / "backend" / "data" / "demo_samples"
 SUPPORTED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -337,6 +346,12 @@ def load_evaluation_metrics(metrics_path_str: str) -> Optional[Dict[str, Any]]:
 def get_cached_dataset_summary(report_path_str: str) -> Dict[str, Any]:
     """Load dataset split summary with verified fallback when processed/ is absent."""
     return load_dataset_summary(Path(report_path_str))
+
+
+@st.cache_data(show_spinner=False)
+def get_cached_benchmark_report(benchmark_path_str: str) -> Optional[Dict[str, Any]]:
+    """Load precomputed baseline comparison, ablation, and latency benchmark JSON."""
+    return load_benchmark_report(Path(benchmark_path_str))
 
 
 def _generate_synthetic_sample(sample_key: str) -> bytes:
@@ -756,7 +771,10 @@ def render_sidebar(
             "Augmentation & Robustness Test (Objective 4)",
             options=AUGMENTATION_OPTIONS,
             index=0,
-            help="Simulate real-world aerial inspection conditions prior to YOLO inference.",
+            help=(
+                "Apply simulated weather/rotation/illumination perturbations to existing images "
+                "to test perturbation robustness (not a substitute for field UAV flight trials)."
+            ),
         )
 
         conf_threshold = st.slider(
@@ -806,8 +824,9 @@ def render_sidebar(
 def render_dataset_and_evaluation_section(
     metrics_data: Optional[Dict[str, Any]],
     dataset_summary: Dict[str, Any],
+    benchmark_data: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Render harmonized dataset stats, Objective 4 augmentations, and evaluation metrics."""
+    """Render harmonized dataset stats, Objective 4 augmentations, evaluation metrics, and benchmarks."""
     st.markdown('<div class="section-title">Harmonized Dataset & Augmentation Profile</div>', unsafe_allow_html=True)
 
     d1, d2, d3, d4 = st.columns(4)
@@ -868,18 +887,103 @@ def render_dataset_and_evaluation_section(
                 "`N/A (0 test samples)` instead of propagating aggregate mAP50-95."
             )
     with c_right:
+        history = metrics_data.get("training_history") or {}
+        best_ep = history.get("best_epoch_by_map50_95") or {}
+        best_ep_line = (
+            f"<strong>Best Val Epoch:</strong> {best_ep.get('epoch')} "
+            f"(mAP@50-95={best_ep.get('mAP50_95')})<br/>"
+            if best_ep
+            else ""
+        )
         st.markdown(
             f"""
             <div class="metrics-card">
                 <strong>Checkpoint:</strong> <code>backend/models/best.pt</code><br/>
-                <strong>Training Epochs:</strong> {train_params.get("epochs", "-")}<br/>
-                <strong>Train Image Size:</strong> {train_params.get("imgsz", "-")} px<br/>
-                <strong>Batch Size:</strong> {train_params.get("batch", "-")}<br/>
+                <strong>Device:</strong> <code>{metrics_data.get("device", train_params.get("device", "-"))}</code><br/>
+                <strong>Training Epochs:</strong> {metrics_data.get("epochs", train_params.get("epochs", "-"))}<br/>
+                <strong>Train Image Size:</strong> {metrics_data.get("imgsz", train_params.get("imgsz", "-"))} px<br/>
+                <strong>Batch Size:</strong> {metrics_data.get("batch", train_params.get("batch", "-"))}<br/>
+                {best_ep_line}
                 <strong>Evaluation Status:</strong> <code>{metrics_data.get("status", "unknown")}</code>
             </div>
             """,
             unsafe_allow_html=True,
         )
+
+    st.markdown('<div class="section-title">Sleeper Localizer & Geometric Alignment (dataset_e)</div>', unsafe_allow_html=True)
+    sleeper_loc = load_sleeper_localizer_metrics(SLEEPER_LOCALIZER_METRICS_PATH)
+    if sleeper_loc and isinstance(sleeper_loc.get("metrics"), dict):
+        sm = sleeper_loc["metrics"]
+        s1, s2, s3, s4, s5 = st.columns(5)
+        with s1:
+            st.metric("mAP@50", f"{sm.get('mAP50', 0.0):.4f}")
+        with s2:
+            st.metric("mAP@50-95", f"{sm.get('mAP50_95', 0.0):.4f}")
+        with s3:
+            st.metric("Precision", f"{sm.get('precision', 0.0):.4f}")
+        with s4:
+            st.metric("Recall", f"{sm.get('recall', 0.0):.4f}")
+        with s5:
+            st.metric("Test Coverage", f"{sleeper_loc.get('test_boxes', 0):,} boxes / {sleeper_loc.get('test_images', 0)} imgs")
+        st.caption(
+            "Single-class intact sleeper localizer trained on `dataset_e` for geometric spacing/alignment checks "
+            "(kept separate from the 5-class YOLO defect detector's `sleeper_misalignment` class)."
+        )
+    else:
+        st.info("Sleeper localizer metrics (`backend/models/sleeper_localizer_metrics.json`) not available yet.")
+
+    st.markdown('<div class="section-title">Baseline Comparison, Ablation & Latency Benchmarks</div>', unsafe_allow_html=True)
+    if not benchmark_data:
+        st.info(
+            "Benchmark report (`backend/models/benchmark_report.json`) is not available yet. "
+            "Run `python backend/scripts/run_benchmarks.py` to generate baseline comparison, "
+            "ablation, and latency metrics."
+        )
+    else:
+        lat = benchmark_data.get("latency_benchmark") or {}
+        if lat:
+            l1, l2, l3, l4, l5 = st.columns(5)
+            with l1:
+                st.metric("Throughput", f"{lat.get('fps', 0.0):.1f} FPS")
+            with l2:
+                st.metric("Wall Latency", f"{lat.get('wall_clock_ms_per_image', 0.0):.2f} ms/img")
+            with l3:
+                st.metric("Preprocess", f"{lat.get('preprocess_ms', 0.0):.2f} ms")
+            with l4:
+                st.metric("Inference", f"{lat.get('inference_ms', 0.0):.2f} ms")
+            with l5:
+                st.metric("Postprocess", f"{lat.get('postprocess_ms', 0.0):.2f} ms")
+            st.caption(
+                f"Measured on device `{lat.get('device', benchmark_data.get('device', '-'))}` | "
+                f"imgsz={lat.get('imgsz', '-')} | batch={lat.get('batch_size', '-')} | "
+                f"warmup={lat.get('warmup_iters', '-')} | timed={lat.get('timed_iters', '-')}"
+            )
+
+        base_rows = format_baseline_comparison_rows(benchmark_data)
+        if base_rows:
+            st.markdown("**Baseline Model Comparison**")
+            st.dataframe(pd.DataFrame(base_rows), use_container_width=True, hide_index=True)
+
+        ablation_rows = format_ablation_rows(benchmark_data)
+        ablation = benchmark_data.get("ablation_study") or {}
+        if ablation_rows:
+            st.markdown("**Ablation Study (Same Evaluation Split)**")
+            st.dataframe(pd.DataFrame(ablation_rows), use_container_width=True, hide_index=True)
+            deltas = ablation.get("deltas") or {}
+            if deltas:
+                st.caption(f"Ablation Deltas (Augmented - Baseline): {deltas}")
+            elif ablation.get("note"):
+                st.caption(str(ablation["note"]))
+
+    st.markdown('<div class="section-title">Methodology & Honest Limitations</div>', unsafe_allow_html=True)
+    st.warning(
+        f"**Rule-Based / Heuristic Severity Scoring:** {SEVERITY_METHODOLOGY_NOTE}\n\n"
+        "**Simulated Robustness vs. Field UAV Flights:** Objective 4 weather, blur, rotation, and "
+        "illumination controls apply synthetic perturbations to existing test/uploaded images to evaluate "
+        "perturbation robustness; they do not replace field-validated UAV flight trials.\n\n"
+        "**Zero-Sample Classes:** Defect classes with zero annotated test samples (`obstacle`, "
+        "`sleeper_misalignment` when absent) report `N/A (0 test samples)` until real labeled frames are ingested."
+    )
 
 
 def render_inspection_results(result: Dict[str, Any]) -> None:
@@ -941,9 +1045,9 @@ def render_inspection_results(result: Dict[str, Any]) -> None:
         st.markdown(
             f"""
             <div class="kpi-card" style="border-top-color: {risk_color};">
-                <div class="kpi-label">Track Risk Index</div>
+                <div class="kpi-label">Track Risk Index (Heuristic)</div>
                 <div class="kpi-value">{analysis.track_risk_index:.1f} <span style="font-size:0.95rem;color:#64748B;">/ 100</span></div>
-                <div class="kpi-sub">Composite severity score</div>
+                <div class="kpi-sub">Rule-based threshold risk score</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1109,6 +1213,7 @@ def main() -> None:
     service, classes_cfg = get_cached_resources()
     metrics_data = load_evaluation_metrics(str(METRICS_PATH))
     dataset_summary = get_cached_dataset_summary(str(DATASET_REPORT_PATH))
+    benchmark_data = get_cached_benchmark_report(str(BENCHMARK_REPORT_PATH))
     demo_samples = list_demo_samples(str(DEMO_SAMPLES_DIR))
 
     st.markdown(
@@ -1191,7 +1296,7 @@ def main() -> None:
                 user_triggered_action = True
 
     with tab_eval:
-        render_dataset_and_evaluation_section(metrics_data, dataset_summary)
+        render_dataset_and_evaluation_section(metrics_data, dataset_summary, benchmark_data)
 
     # Auto-load first sample on initial cold start without jumping viewport on load
     if "active_source" not in st.session_state and demo_samples:

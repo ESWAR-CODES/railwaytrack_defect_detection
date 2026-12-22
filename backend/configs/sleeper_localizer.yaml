@@ -1,0 +1,10 @@
+# Single-class normal-sleeper localizer config (derived from dataset_e)
+# Class 0: sleeper (intact top-down sleepers; raw Rail class dropped)
+
+path: C:/Users/eswar/OneDrive/Desktop/Railway-defect-detection/backend/data/processed_sleeper
+train: images/train
+val: images/val
+test: images/test
+nc: 1
+names:
+  0: sleeper

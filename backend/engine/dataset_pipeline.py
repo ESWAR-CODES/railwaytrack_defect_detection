@@ -1,6 +1,5 @@
 """Dataset Harmonization, Augmentation, and Splitting Pipeline.
 
-Mohan Babu University - Dept. of CSE (AI & ML) - Team B6-B3.
 Phase 2: Dataset Harmonization, Merging, Splitting & Drone Augmentation.
 """
 
@@ -11,7 +10,13 @@ import logging
 import math
 import os
 import random
+import re
 import shutil
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +28,7 @@ import numpy as np
 import yaml
 
 from backend.engine.config_loader import (
+    NON_DEFECT_GUARD_LABELS,
     ClassesConfig,
     get_default_config_path,
     load_classes_config,
@@ -36,6 +42,40 @@ if not logger.handlers:
     logger.setLevel(logging.INFO)
 
 SUPPORTED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+DEFAULT_SPLIT_RATIOS: Dict[str, float] = {"train": 0.7, "val": 0.2, "test": 0.1}
+
+# Single source of truth for drone-vision augmentation transforms and probabilities.
+# Both create_drone_augmentation_pipeline() and dataset_report.json read from this spec.
+DRONE_AUGMENTATION_SPEC: Dict[str, Any] = {
+    "bbox_format": "yolo",
+    "bbox_min_visibility": 0.3,
+    "applied_to_splits": ["train"],
+    "transforms": [
+        {
+            "name": "Rotate",
+            "p": 0.7,
+            "params": {"limit": 15, "border_mode": "BORDER_REFLECT_101"},
+        },
+        {
+            "name": "MotionBlur",
+            "p": 0.3,
+            "params": {"blur_limit": [3, 7]},
+        },
+        {
+            "name": "RandomBrightnessContrast",
+            "p": 0.4,
+            "params": {"brightness_limit": 0.2, "contrast_limit": 0.2},
+        },
+        {
+            "name": "OneOf",
+            "p": 0.3,
+            "transforms": [
+                {"name": "RandomFog", "p": 0.5, "params": {}},
+                {"name": "RandomRain", "p": 0.5, "params": {}},
+            ],
+        },
+    ],
+}
 
 
 @dataclass
@@ -166,7 +206,7 @@ def clamp_and_validate_bbox(
 
 def find_dataset_root(raw_dir: Union[str, Path]) -> Path:
     """Detect if raw_dir has nested subfolders (e.g. from an extracted ZIP archive).
-    
+
     Returns the deepest directory containing data.yaml or train/valid/test directories.
     """
     raw_dir = Path(raw_dir).resolve()
@@ -190,6 +230,294 @@ def find_dataset_root(raw_dir: Union[str, Path]) -> Path:
                 return sub
 
     return raw_dir
+
+
+class DatasetDownloadError(RuntimeError):
+    """Raised when a remote dataset download fails or lacks credentials/network."""
+
+
+def safe_extract_zip(zip_path: Union[str, Path], extract_dir: Union[str, Path]) -> Path:
+    """Safely extract a ZIP archive into extract_dir (preventing path traversal) and return dataset root."""
+    src_zip = Path(zip_path).resolve()
+    if not src_zip.exists() or not src_zip.is_file():
+        raise FileNotFoundError(f"ZIP archive not found: {src_zip}")
+
+    dest = Path(extract_dir).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(src_zip, "r") as zf:
+        for member in zf.infolist():
+            member_path = (dest / member.filename).resolve()
+            if not str(member_path).startswith(str(dest)):
+                raise ValueError(f"Unsafe path detected inside ZIP archive: {member.filename}")
+        zf.extractall(dest)
+
+    return find_dataset_root(dest)
+
+
+def resolve_or_extract_raw_source(
+    raw_source: Union[str, Path],
+    extract_dir: Optional[Union[str, Path]] = None,
+) -> Path:
+    """Accept either a local directory or a .zip archive (or directory containing a .zip) and return dataset root."""
+    raw_path = Path(raw_source).resolve()
+    if not raw_path.exists():
+        return raw_path
+
+    if raw_path.is_file() and raw_path.suffix.lower() == ".zip":
+        target = Path(extract_dir).resolve() if extract_dir else (raw_path.parent / raw_path.stem)
+        logger.info(f"Extracting raw ZIP archive {raw_path} -> {target}")
+        return safe_extract_zip(raw_path, target)
+
+    if raw_path.is_dir():
+        has_images = any(
+            p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
+            for p in raw_path.rglob("*")
+        )
+        if not has_images:
+            zips = sorted(raw_path.glob("*.zip"))
+            if zips:
+                logger.info(f"Found ZIP archive inside {raw_path}: {zips[0].name}; extracting...")
+                return safe_extract_zip(zips[0], raw_path)
+
+    return find_dataset_root(raw_path)
+
+
+def parse_roboflow_url(roboflow_url: str) -> Dict[str, Optional[str]]:
+    """Parse a Roboflow Universe/App/export URL or '<workspace>/<project>[/<version>]' slug."""
+    cleaned = (roboflow_url or "").strip()
+    if not cleaned:
+        raise DatasetDownloadError("Roboflow URL cannot be empty.")
+
+    # Support shorthand slugs such as 'railway-research/railway-track-obstacle-detection-gca3w'
+    if "://" not in cleaned and "/" in cleaned:
+        parts = [p for p in cleaned.strip("/").split("/") if p]
+        if len(parts) in (2, 3) and all(parts):
+            version = parts[2] if len(parts) == 3 and parts[2].isdigit() else "1"
+            return {
+                "workspace": parts[0],
+                "project": parts[1],
+                "version": version,
+                "is_direct": "false",
+            }
+
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise DatasetDownloadError(
+            f"Invalid Roboflow URL '{roboflow_url}'. Expected an https://universe.roboflow.com/... URL, "
+            "a '<workspace>/<project>[/<version>]' slug, or a direct .zip URL."
+        )
+
+    is_direct = (
+        parsed.path.lower().endswith(".zip")
+        or "api.roboflow.com" in parsed.netloc.lower()
+        or "api_key=" in parsed.query
+    )
+    match = re.search(
+        r"roboflow\.com/([^/]+)/([^/]+)/(?:dataset/)?(\d+)",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        return {
+            "workspace": match.group(1),
+            "project": match.group(2),
+            "version": match.group(3),
+            "is_direct": "true" if is_direct else "false",
+        }
+    match_no_ver = re.search(
+        r"roboflow\.com/([^/]+)/([^/?#]+)",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if match_no_ver:
+        return {
+            "workspace": match_no_ver.group(1),
+            "project": match_no_ver.group(2),
+            "version": "1",
+            "is_direct": "true" if is_direct else "false",
+        }
+    return {
+        "workspace": None,
+        "project": None,
+        "version": None,
+        "is_direct": "true" if is_direct else "false",
+    }
+
+
+def _download_url_to_file(url: str, dest_file: Path, headers: Optional[Dict[str, str]] = None) -> None:
+    """Download an HTTP/HTTPS URL to dest_file with clean error translation."""
+    req = urllib.request.Request(url, headers=headers or {"User-Agent": "RailwayDefectPipeline/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp, open(dest_file, "wb") as out_f:
+            shutil.copyfileobj(resp, out_f)
+    except urllib.error.HTTPError as exc:
+        raise DatasetDownloadError(
+            f"HTTP {exc.code} downloading '{url}': {exc.reason}. "
+            "Verify your URL/credentials or download the YOLO ZIP manually and pass --raw-c <path/to/export.zip>."
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise DatasetDownloadError(
+            f"Network error downloading '{url}': {exc.reason}. "
+            "Check connectivity or download the YOLO ZIP offline and pass --raw-c <path/to/export.zip>."
+        ) from exc
+    except Exception as exc:
+        raise DatasetDownloadError(
+            f"Failed to download '{url}': {exc}. "
+            "Place an extracted YOLO dataset or .zip in backend/data/raw/dataset_c/ and pass --raw-c."
+        ) from exc
+
+
+def download_from_roboflow_url(
+    roboflow_url: str,
+    target_dir: Union[str, Path],
+    api_key: Optional[str] = None,
+    export_format: str = "yolov11",
+) -> Path:
+    """Download and extract a Roboflow YOLO dataset into target_dir.
+
+    Fails cleanly with DatasetDownloadError and manual fallback instructions if
+    ROBOFLOW_API_KEY is missing or network/HTTP access is unavailable.
+    """
+    info = parse_roboflow_url(roboflow_url)
+    dest = Path(target_dir).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    effective_key = api_key or os.environ.get("ROBOFLOW_API_KEY")
+
+    if info["is_direct"] == "true":
+        zip_dest = dest / "roboflow_dataset.zip"
+        _download_url_to_file(roboflow_url, zip_dest)
+        return safe_extract_zip(zip_dest, dest)
+
+    if not effective_key:
+        raise DatasetDownloadError(
+            "ROBOFLOW_API_KEY environment variable is not set for Roboflow Universe download. "
+            "Either set ROBOFLOW_API_KEY, pass a direct Roboflow export .zip URL, or download the "
+            "YOLOv11/YOLOv8 ZIP manually and run: python backend/scripts/prepare_dataset.py --raw-c <path/to/dataset.zip>"
+        )
+
+    workspace, project, version = info["workspace"], info["project"], info["version"]
+    if not (workspace and project and version):
+        raise DatasetDownloadError(
+            f"Could not parse workspace/project/version from Roboflow URL '{roboflow_url}'. "
+            "Expected format: https://universe.roboflow.com/<workspace>/<project>/dataset/<version>"
+        )
+
+    # Prefer official roboflow SDK if installed; otherwise query Roboflow REST metadata/export
+    try:
+        from roboflow import Roboflow  # type: ignore
+
+        rf = Roboflow(api_key=effective_key)
+        ds = rf.workspace(workspace).project(project).version(int(version)).download(
+            export_format, location=str(dest)
+        )
+        return find_dataset_root(getattr(ds, "location", dest))
+    except ImportError:
+        api_url = (
+            f"https://api.roboflow.com/{workspace}/{project}/{version}/{export_format}"
+            f"?api_key={urllib.parse.quote(effective_key)}"
+        )
+        meta_file = dest / "roboflow_export_meta.json"
+        _download_url_to_file(api_url, meta_file)
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            export_link = (meta.get("export") or {}).get("link")
+        except Exception as exc:
+            raise DatasetDownloadError(f"Invalid Roboflow API response: {exc}") from exc
+        if not export_link:
+            raise DatasetDownloadError(
+                "Roboflow API response did not include an export download link. "
+                "Install `roboflow` or download the ZIP manually and pass --raw-c."
+            )
+        zip_dest = dest / "roboflow_dataset.zip"
+        _download_url_to_file(export_link, zip_dest)
+        return safe_extract_zip(zip_dest, dest)
+    except DatasetDownloadError:
+        raise
+    except Exception as exc:
+        raise DatasetDownloadError(
+            f"Roboflow download failed for '{roboflow_url}': {exc}. "
+            "Download the YOLO ZIP manually and pass --raw-c <path/to/dataset.zip>."
+        ) from exc
+
+
+def parse_hf_repo(hf_repo: str) -> str:
+    """Normalize a Hugging Face dataset repo ID (<owner>/<repo>) or URL."""
+    cleaned = (hf_repo or "").strip().rstrip("/")
+    if not cleaned:
+        raise DatasetDownloadError("Hugging Face dataset repo cannot be empty.")
+
+    if cleaned.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlparse(cleaned)
+        if "huggingface.co" not in parsed.netloc.lower():
+            raise DatasetDownloadError(f"Invalid Hugging Face URL '{hf_repo}'.")
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) >= 3 and parts[0] == "datasets":
+            return f"{parts[1]}/{parts[2]}"
+        if len(parts) >= 2:
+            return f"{parts[0]}/{parts[1]}"
+        raise DatasetDownloadError(
+            f"Could not extract <owner>/<repo> from Hugging Face URL '{hf_repo}'."
+        )
+
+    if "/" not in cleaned or len(cleaned.split("/")) != 2:
+        raise DatasetDownloadError(
+            f"Invalid Hugging Face repo '{hf_repo}'. Expected '<owner>/<dataset_name>'."
+        )
+    return cleaned
+
+
+def download_from_hf_repo(
+    hf_repo: str,
+    target_dir: Union[str, Path],
+    token: Optional[str] = None,
+) -> Path:
+    """Download and extract a YOLO dataset from Hugging Face Hub into target_dir."""
+    repo_id = parse_hf_repo(hf_repo)
+    dest = Path(target_dir).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    effective_token = token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")
+
+    try:
+        from huggingface_hub import snapshot_download  # type: ignore
+    except ImportError as exc:
+        raise DatasetDownloadError(
+            "huggingface_hub is not installed in this environment. "
+            "Install it (`pip install huggingface_hub`) and set HF_TOKEN if the dataset is gated/private, "
+            "or place the downloaded YOLO folder/ZIP in backend/data/raw/dataset_c/ and pass --raw-c."
+        ) from exc
+
+    try:
+        snapshot_download(
+            repo_id=repo_id,
+            repo_type="dataset",
+            local_dir=str(dest),
+            token=effective_token,
+        )
+        return resolve_or_extract_raw_source(dest)
+    except Exception as exc:
+        raise DatasetDownloadError(
+            f"Hugging Face download failed for '{repo_id}': {exc}. "
+            "Check network access and HF_TOKEN (for private/gated datasets), or download locally "
+            "and pass --raw-c backend/data/raw/dataset_c."
+        ) from exc
+
+
+def download_dataset_c_source(
+    target_dir: Union[str, Path],
+    roboflow_url: Optional[str] = None,
+    hf_repo: Optional[str] = None,
+    roboflow_api_key: Optional[str] = None,
+    hf_token: Optional[str] = None,
+) -> Path:
+    """Download optional Dataset C from either Roboflow URL or Hugging Face dataset repo."""
+    if roboflow_url and hf_repo:
+        raise DatasetDownloadError("Specify only one of --roboflow-url or --hf-repo, not both.")
+    if roboflow_url:
+        return download_from_roboflow_url(roboflow_url, target_dir, api_key=roboflow_api_key)
+    if hf_repo:
+        return download_from_hf_repo(hf_repo, target_dir, token=hf_token)
+    raise DatasetDownloadError("Either --roboflow-url or --hf-repo must be provided.")
 
 
 def parse_dataset_classes(data_yaml_path: Optional[Union[str, Path]]) -> Dict[int, str]:
@@ -219,6 +547,67 @@ def parse_dataset_classes(data_yaml_path: Optional[Union[str, Path]]) -> Dict[in
     return {}
 
 
+def parse_dataset_classes_txt(classes_txt_path: Optional[Union[str, Path]]) -> Dict[int, str]:
+    """Parse newline-delimited YOLO class names from a classes.txt file."""
+    if not classes_txt_path:
+        return {}
+    path = Path(classes_txt_path)
+    if not path.exists():
+        return {}
+    lines = [ln.strip() for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+    return {idx: name for idx, name in enumerate(lines)}
+
+
+def _build_raw_class_mapping(
+    raw_classes: Dict[int, str],
+    raw_class_instance_counts: Dict[str, int],
+    config: ClassesConfig,
+) -> List[Dict[str, Any]]:
+    """Build deterministic source-to-target label mapping entries for a raw dataset."""
+    entries: List[Dict[str, Any]] = []
+    seen_names: Set[str] = set()
+
+    ordered_pairs: List[Tuple[Optional[int], str]] = [
+        (cid, cname) for cid, cname in sorted(raw_classes.items(), key=lambda kv: kv[0])
+    ]
+    for cname in sorted(raw_class_instance_counts.keys()):
+        if cname not in raw_classes.values():
+            ordered_pairs.append((None, cname))
+
+    for raw_cid, raw_cname in ordered_pairs:
+        if raw_cname in seen_names:
+            continue
+        seen_names.add(raw_cname)
+        instances = int(raw_class_instance_counts.get(raw_cname, 0))
+        try:
+            canonical_name = config.resolve_alias(raw_cname)
+            canonical_id = config.get_class_id(canonical_name)
+            entries.append(
+                {
+                    "raw_id": raw_cid,
+                    "raw_name": raw_cname,
+                    "target_class": canonical_name,
+                    "target_id": canonical_id,
+                    "status": "mapped",
+                    "raw_instances": instances,
+                }
+            )
+        except ValueError:
+            status = "dropped_non_defect" if config.is_non_defect_label(raw_cname) else "dropped_unmapped"
+            entries.append(
+                {
+                    "raw_id": raw_cid,
+                    "raw_name": raw_cname,
+                    "target_class": None,
+                    "target_id": None,
+                    "status": status,
+                    "raw_instances": instances,
+                }
+            )
+
+    return entries
+
+
 def find_image_label_pairs(root_dir: Path) -> List[Tuple[Path, Optional[Path]]]:
     """Find all image files in a dataset directory paired with their corresponding .txt label files.
     
@@ -230,8 +619,8 @@ def find_image_label_pairs(root_dir: Path) -> List[Tuple[Path, Optional[Path]]]:
     pairs: List[Tuple[Path, Optional[Path]]] = []
     seen_images: Set[Path] = set()
 
-    # Search for all image files recursively
-    for file_path in root_dir.rglob("*"):
+    # Search for all image files recursively in deterministic sorted order
+    for file_path in sorted(root_dir.rglob("*")):
         if not file_path.is_file():
             continue
         ext = file_path.suffix.lower()
@@ -287,8 +676,13 @@ def load_coco_annotations_fallback(
 
     # Group annotations by image_id
     img_bboxes: Dict[int, List[BBox]] = {img_id: [] for img_id in images_info}
+    img_raw_box_counts: Dict[int, int] = {img_id: 0 for img_id in images_info}
     dropped_classes: Dict[str, int] = {}
+    raw_class_instance_counts: Dict[str, int] = {str(name): 0 for name in categories.values()}
+    class_instance_counts: Dict[str, int] = {name: 0 for name in config.classes.values()}
     malformed_lines = 0
+    total_boxes_loaded = 0
+    dropped_all_boxes_images = 0
 
     for ann in coco_data.get("annotations", []):
         img_id = ann.get("image_id")
@@ -304,6 +698,9 @@ def load_coco_annotations_fallback(
         cat_name = categories.get(ann.get("category_id"))
         if not cat_name:
             continue
+
+        img_raw_box_counts[img_id] += 1
+        raw_class_instance_counts[cat_name] = raw_class_instance_counts.get(cat_name, 0) + 1
 
         try:
             canonical_name = config.resolve_alias(cat_name)
@@ -327,6 +724,8 @@ def load_coco_annotations_fallback(
         clamped = clamp_and_validate_bbox(canonical_id, xc_norm, yc_norm, w_norm, h_norm)
         if clamped:
             img_bboxes[img_id].append(clamped)
+            class_instance_counts[canonical_name] += 1
+            total_boxes_loaded += 1
 
     samples: List[SampleItem] = []
     for img_id, img_meta in images_info.items():
@@ -340,20 +739,40 @@ def load_coco_annotations_fallback(
             else:
                 continue
 
+        bboxes_for_img = img_bboxes.get(img_id, [])
+        if img_raw_box_counts.get(img_id, 0) > 0 and not bboxes_for_img:
+            dropped_all_boxes_images += 1
+            continue
+
         samples.append(
             SampleItem(
                 image_path=img_path,
                 source_tag=source_tag,
-                bboxes=img_bboxes.get(img_id, []),
+                bboxes=bboxes_for_img,
                 label_path=coco_json_path,
                 original_stem=img_path.stem,
             )
         )
 
+    raw_classes_dict = {int(cid): str(cname) for cid, cname in categories.items()}
     stats = {
+        "source_tag": source_tag,
+        "raw_root": str(images_dir),
+        "format": "coco",
+        "status": "ingested" if samples else "empty",
         "total_images": len(samples),
+        "total_images_found": len(samples),
+        "total_labels_found": len(samples) if coco_data.get("annotations") else 0,
+        "total_boxes_loaded": total_boxes_loaded,
         "dropped_unmapped_classes": dropped_classes,
+        "dropped_all_boxes_images": dropped_all_boxes_images,
         "malformed_lines_skipped": malformed_lines,
+        "class_instance_counts": class_instance_counts,
+        "raw_class_names": {str(k): v for k, v in raw_classes_dict.items()},
+        "raw_class_instance_counts": raw_class_instance_counts,
+        "raw_class_mapping": _build_raw_class_mapping(
+            raw_classes_dict, raw_class_instance_counts, config
+        ),
     }
     return samples, stats
 
@@ -391,16 +810,30 @@ def load_and_harmonize_dataset(
     # Standard YOLO path
     data_yaml_path = root_dir / "data.yaml"
     raw_classes = parse_dataset_classes(data_yaml_path)
-    logger.info(f"Parsed {len(raw_classes)} raw class names from {data_yaml_path}")
+    if not raw_classes:
+        classes_txt_path = root_dir / "classes.txt"
+        raw_classes = parse_dataset_classes_txt(classes_txt_path)
+        if raw_classes:
+            logger.info(f"Parsed {len(raw_classes)} raw class names from {classes_txt_path}")
+        elif yolo_pairs:
+            logger.warning(
+                f"No data.yaml or classes.txt found in {root_dir}; "
+                "falling back to canonical class IDs 0-4 if numeric IDs match."
+            )
+    else:
+        logger.info(f"Parsed {len(raw_classes)} raw class names from {data_yaml_path}")
 
     samples: List[SampleItem] = []
     dropped_classes: Dict[str, int] = {}
     malformed_lines_skipped = 0
     total_boxes_loaded = 0
+    dropped_all_boxes_images = 0
     class_instance_counts: Dict[str, int] = {name: 0 for name in config.classes.values()}
+    raw_class_instance_counts: Dict[str, int] = {name: 0 for name in raw_classes.values()}
 
     for img_path, lbl_path in yolo_pairs:
         valid_bboxes: List[BBox] = []
+        raw_boxes_in_file = 0
 
         if lbl_path and lbl_path.exists():
             try:
@@ -410,6 +843,7 @@ def load_and_harmonize_dataset(
                     if not line or line.startswith("#"):
                         continue
 
+                    raw_boxes_in_file += 1
                     parts = line.split()
                     if len(parts) < 5:
                         malformed_lines_skipped += 1
@@ -425,14 +859,24 @@ def load_and_harmonize_dataset(
                         malformed_lines_skipped += 1
                         continue
 
-                    raw_cname = raw_classes.get(raw_cid, str(raw_cid))
+                    if raw_classes:
+                        raw_cname = raw_classes.get(raw_cid, str(raw_cid))
+                    elif raw_cid in config.classes:
+                        # Fallback to canonical taxonomy when raw dataset omits data.yaml/classes.txt
+                        raw_cname = config.get_class_name(raw_cid)
+                    else:
+                        raw_cname = str(raw_cid)
+
+                    raw_class_instance_counts[raw_cname] = (
+                        raw_class_instance_counts.get(raw_cname, 0) + 1
+                    )
 
                     # Resolve alias to canonical class
                     try:
                         canonical_name = config.resolve_alias(raw_cname)
                         canonical_id = config.get_class_id(canonical_name)
                     except ValueError:
-                        # Unmapped or irrelevant class (e.g. fastener_present)
+                        # Unmapped or non-defect / intact class (e.g. fastener_present)
                         dropped_classes[raw_cname] = dropped_classes.get(raw_cname, 0) + 1
                         continue
 
@@ -448,6 +892,12 @@ def load_and_harmonize_dataset(
             except Exception as e:
                 logger.warning(f"Error reading label file {lbl_path}: {e}")
 
+        # Skip images whose every raw box was unmapped/dropped or invalid so they are not
+        # written as false empty background negatives; preserve genuinely empty raw labels.
+        if raw_boxes_in_file > 0 and not valid_bboxes:
+            dropped_all_boxes_images += 1
+            continue
+
         samples.append(
             SampleItem(
                 image_path=img_path,
@@ -458,22 +908,228 @@ def load_and_harmonize_dataset(
             )
         )
 
+    effective_raw_classes = raw_classes or {
+        idx: name for idx, name in config.classes.items() if raw_class_instance_counts.get(name, 0) > 0
+    }
+    raw_class_mapping = _build_raw_class_mapping(
+        effective_raw_classes, raw_class_instance_counts, config
+    )
+
     stats = {
         "source_tag": source_tag,
         "raw_root": str(root_dir),
+        "format": "yolo",
+        "status": "ingested" if samples else "empty",
         "total_images_found": len(samples),
         "total_labels_found": sum(1 for _, lbl in yolo_pairs if lbl is not None),
         "total_boxes_loaded": total_boxes_loaded,
         "dropped_unmapped_classes": dropped_classes,
+        "dropped_all_boxes_images": dropped_all_boxes_images,
         "malformed_lines_skipped": malformed_lines_skipped,
         "class_instance_counts": class_instance_counts,
+        "raw_class_names": {str(k): v for k, v in effective_raw_classes.items()},
+        "raw_class_instance_counts": raw_class_instance_counts,
+        "raw_class_mapping": raw_class_mapping,
     }
 
     logger.info(
         f"[{source_tag}] Successfully loaded {len(samples)} images, {total_boxes_loaded} valid boxes, "
-        f"dropped unmapped: {dropped_classes}"
+        f"dropped unmapped: {dropped_classes}, dropped all-box-filtered images: {dropped_all_boxes_images}"
     )
     return samples, stats
+
+
+def ingest_raw_sources(
+    sources: Sequence[Tuple[str, Union[str, Path], str]],
+    config: Optional[ClassesConfig] = None,
+) -> Tuple[List[SampleItem], Dict[str, Any]]:
+    """Ingest and harmonize multiple raw dataset directories (e.g. dataset_a, dataset_b, dataset_c, dataset_d).
+
+    Each item in ``sources`` is a ``(source_name, raw_dir, source_tag)`` tuple.
+    Missing or empty optional directories are recorded cleanly in ``source_stats`` without failing.
+    """
+    if config is None:
+        config = load_classes_config()
+
+    all_samples: List[SampleItem] = []
+    source_stats: Dict[str, Any] = {}
+
+    for source_name, raw_dir, source_tag in sources:
+        raw_path = Path(raw_dir)
+        if not raw_path.exists():
+            logger.info(f"Raw source '{source_name}' not found at {raw_path} (skipping).")
+            source_stats[source_name] = {
+                "source_tag": source_tag,
+                "raw_root": str(raw_path.resolve()),
+                "format": "yolo",
+                "status": "not_provided",
+                "total_images_found": 0,
+                "total_labels_found": 0,
+                "total_boxes_loaded": 0,
+                "dropped_unmapped_classes": {},
+                "dropped_all_boxes_images": 0,
+                "malformed_lines_skipped": 0,
+                "class_instance_counts": {name: 0 for name in config.classes.values()},
+                "raw_class_names": {},
+                "raw_class_instance_counts": {},
+                "raw_class_mapping": [],
+            }
+            continue
+
+        resolved_source = resolve_or_extract_raw_source(raw_path)
+        samples, stats = load_and_harmonize_dataset(resolved_source, source_tag=source_tag, config=config)
+        all_samples.extend(samples)
+        source_stats[source_name] = stats
+
+    return all_samples, source_stats
+
+
+def audit_label_mappings(
+    config: Optional[ClassesConfig] = None,
+    source_stats: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Audit classes.yaml alias mappings and raw dataset label mappings.
+
+    Verifies that no intact / non-defect labels (such as ``fastener_present`` or
+    ``sleeper_present``) resolve into ``missing_fastener``, ``sleeper_misalignment``,
+    or any canonical defect class, and produces a structured source-to-target summary.
+    """
+    if config is None:
+        config = load_classes_config()
+
+    non_defect_checked = sorted(
+        {str(lbl).strip().lower() for lbl in list(NON_DEFECT_GUARD_LABELS) + list(config.non_defect_labels) if str(lbl).strip()}
+    )
+    violations: List[Dict[str, str]] = []
+
+    for label in non_defect_checked:
+        try:
+            mapped_target = config.resolve_alias(label)
+            violations.append(
+                {
+                    "non_defect_label": label,
+                    "mapped_to": mapped_target,
+                    "reason": "Intact/non-defect label must not resolve to a canonical defect class.",
+                }
+            )
+        except ValueError:
+            pass
+
+    configured_aliases_by_target: Dict[str, List[str]] = {
+        cname: [] for cname in config.classes.values()
+    }
+    for alias, target in config.aliases.items():
+        if target in configured_aliases_by_target:
+            configured_aliases_by_target[target].append(alias)
+
+    source_to_target_mappings: Dict[str, Any] = {}
+    total_raw_boxes = 0
+    total_mapped_boxes = 0
+    total_dropped_boxes = 0
+    dropped_by_label: Dict[str, int] = {}
+
+    for source_name, stats in (source_stats or {}).items():
+        raw_mapping = stats.get("raw_class_mapping", [])
+        mapped_labels = [entry for entry in raw_mapping if entry.get("status") == "mapped"]
+        dropped_labels = [entry for entry in raw_mapping if entry.get("status") != "mapped"]
+
+        src_mapped_boxes = int(stats.get("total_boxes_loaded", 0))
+        src_dropped_map = stats.get("dropped_unmapped_classes", {}) or {}
+        src_dropped_boxes = sum(int(v) for v in src_dropped_map.values())
+
+        total_mapped_boxes += src_mapped_boxes
+        total_dropped_boxes += src_dropped_boxes
+        total_raw_boxes += src_mapped_boxes + src_dropped_boxes
+
+        for lbl_name, cnt in src_dropped_map.items():
+            dropped_by_label[lbl_name] = dropped_by_label.get(lbl_name, 0) + int(cnt)
+
+        source_to_target_mappings[source_name] = {
+            "source_tag": stats.get("source_tag"),
+            "status": stats.get("status", "unknown"),
+            "raw_root": stats.get("raw_root"),
+            "mapped_labels": mapped_labels,
+            "dropped_labels": dropped_labels,
+        }
+
+    return {
+        "audit_passed": len(violations) == 0,
+        "non_defect_guard_verified": len(violations) == 0,
+        "non_defect_labels_checked": non_defect_checked,
+        "violations": violations,
+        "canonical_classes": {str(k): v for k, v in config.classes.items()},
+        "configured_aliases_by_target": configured_aliases_by_target,
+        "source_to_target_mappings": source_to_target_mappings,
+        "totals": {
+            "total_raw_boxes": total_raw_boxes,
+            "total_mapped_boxes": total_mapped_boxes,
+            "total_dropped_boxes": total_dropped_boxes,
+            "dropped_by_label": dropped_by_label,
+        },
+    }
+
+
+def get_dataset_c_ingestion_guide() -> Dict[str, Any]:
+    """Return structured instructions for adding real obstacle & sleeper_misalignment YOLO labels.
+
+    How to add real ``obstacle`` (class 3) and ``sleeper_misalignment`` (class 4) annotations:
+    1. Place annotated images and YOLO ``.txt`` labels under ``backend/data/raw/dataset_c/``
+       using either ``images/`` + ``labels/`` or ``train/images/`` + ``train/labels/`` layout.
+    2. Include a ``data.yaml`` listing class names matching canonical names or aliases in
+       ``backend/configs/classes.yaml`` (e.g. ``obstacle``, ``foreign_object``, ``rock``,
+       ``debris``, ``sleeper_misalignment``, ``misaligned_sleeper``, ``broken_sleeper``,
+       ``tie_misalignment``). Without ``data.yaml``, integer IDs ``3`` and ``4`` map
+       directly to ``obstacle`` and ``sleeper_misalignment``.
+    3. Re-run ``python backend/scripts/prepare_dataset.py --raw-c backend/data/raw/dataset_c``
+       (add ``--dry-run`` to preview counts before writing ``backend/data/processed/``).
+    """
+    return {
+        "target_directory": "backend/data/raw/dataset_c",
+        "cli_flag": "--raw-c backend/data/raw/dataset_c",
+        "optional_sleeper_directory": "backend/data/raw/dataset_d",
+        "optional_sleeper_flag": "--raw-d backend/data/raw/dataset_d",
+        "accepted_layouts": [
+            "dataset_c/data.yaml + dataset_c/images/*.jpg + dataset_c/labels/*.txt",
+            "dataset_c/data.yaml + dataset_c/train/images/*.jpg + dataset_c/train/labels/*.txt",
+        ],
+        "canonical_ids": {"obstacle": 3, "sleeper_misalignment": 4},
+        "accepted_aliases": {
+            "obstacle": [
+                "obstacle",
+                "object",
+                "foreign_object",
+                "rock",
+                "stone",
+                "debris",
+                "boulder",
+                "rail_obstacle",
+                "track_obstacle",
+                "animal",
+                "car",
+                "person",
+                "trash",
+                "tree",
+            ],
+            "sleeper_misalignment": [
+                "sleeper_misalignment",
+                "misaligned_sleeper",
+                "broken_sleeper",
+                "defective_sleeper",
+                "damaged_sleeper",
+                "cracked_sleeper",
+                "skewed_sleeper",
+                "displaced_sleeper",
+                "tie_defect",
+                "tie_misalignment",
+                "sleeper_defect",
+            ],
+        },
+        "recommended_roboflow_sources": [
+            "railway-research/railway-track-obstacle-detection-gca3w",
+            "model-train-np/railway-defect-detection-xomw5",
+        ],
+        "command": "python backend/scripts/prepare_dataset.py --raw-c backend/data/raw/dataset_c --raw-d backend/data/raw/dataset_d",
+    }
 
 
 def split_dataset(
@@ -521,7 +1177,7 @@ def split_dataset(
     return {"train": train_set, "val": val_set, "test": test_set}
 
 
-def create_drone_augmentation_pipeline() -> A.Compose:
+def create_drone_augmentation_pipeline(seed: Optional[int] = 42) -> A.Compose:
     """Create an Albumentations composition for drone-vision perturbations.
     
     Includes:
@@ -545,11 +1201,24 @@ def create_drone_augmentation_pipeline() -> A.Compose:
             ),
         ],
         bbox_params=A.BboxParams(
-            format="yolo",
+            format=DRONE_AUGMENTATION_SPEC["bbox_format"],
             label_fields=["class_labels"],
-            min_visibility=0.3,
+            min_visibility=DRONE_AUGMENTATION_SPEC["bbox_min_visibility"],
         ),
+        seed=seed,
     )
+
+
+def get_augmentation_config_summary(augment_factor: float, seed: int) -> Dict[str, Any]:
+    """Return deterministic augmentation configuration metadata for provenance logging."""
+    return {
+        "augment_factor": float(augment_factor),
+        "seed": int(seed),
+        "applied_to_splits": list(DRONE_AUGMENTATION_SPEC["applied_to_splits"]),
+        "bbox_format": DRONE_AUGMENTATION_SPEC["bbox_format"],
+        "bbox_min_visibility": DRONE_AUGMENTATION_SPEC["bbox_min_visibility"],
+        "transforms": DRONE_AUGMENTATION_SPEC["transforms"],
+    }
 
 
 def augment_sample(
@@ -607,10 +1276,12 @@ def write_processed_dataset(
     seed: int = 42,
     dry_run: bool = False,
     source_stats: Optional[Dict[str, Any]] = None,
+    split_ratios: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """Write harmonized and split dataset to backend/data/processed with optional augmentation.
     
-    Generates backend/data/processed/dataset_report.json and validates YOLO directory structure.
+    Generates backend/data/processed/dataset_report.json with full provenance metadata,
+    label mapping audit summary, deterministic reproducibility config, and class coverage.
     """
     if config is None:
         config = load_classes_config()
@@ -618,18 +1289,30 @@ def write_processed_dataset(
     out_dir = Path(out_dir).resolve()
     logger.info(f"Target processed directory: {out_dir} (dry_run={dry_run})")
 
-    # Destination directories
+    effective_split_ratios = dict(split_ratios or DEFAULT_SPLIT_RATIOS)
+
+    # Destination directories (clean stale files on non-dry runs so counts stay exact)
     split_names = ["train", "val", "test"]
     if not dry_run:
         for split in split_names:
-            (out_dir / "images" / split).mkdir(parents=True, exist_ok=True)
-            (out_dir / "labels" / split).mkdir(parents=True, exist_ok=True)
+            img_split_dir = out_dir / "images" / split
+            lbl_split_dir = out_dir / "labels" / split
+            if img_split_dir.exists():
+                shutil.rmtree(img_split_dir)
+            if lbl_split_dir.exists():
+                shutil.rmtree(lbl_split_dir)
+            cache_file = out_dir / "labels" / f"{split}.cache"
+            if cache_file.exists():
+                cache_file.unlink()
+            img_split_dir.mkdir(parents=True, exist_ok=True)
+            lbl_split_dir.mkdir(parents=True, exist_ok=True)
 
-    augmentor = create_drone_augmentation_pipeline()
+    augmentor = create_drone_augmentation_pipeline(seed=seed)
     rng = random.Random(seed)
 
     split_reports: Dict[str, Any] = {}
     used_stems: Set[str] = set()
+    duplicate_stems_renamed = 0
     total_processed_images = 0
     total_augmented_images = 0
 
@@ -642,6 +1325,9 @@ def write_processed_dataset(
         split_aug_count = 0
 
         for sample in sample_list:
+            base_stem = f"{sample.source_tag}_{sample.original_stem}"
+            if base_stem in used_stems:
+                duplicate_stems_renamed += 1
             unique_stem = make_unique_stem(used_stems, sample.source_tag, sample.original_stem)
             ext = sample.image_path.suffix.lower() if sample.image_path.suffix else ".jpg"
 
@@ -714,17 +1400,80 @@ def write_processed_dataset(
             "class_instances": class_instances,
         }
 
+    # Class coverage & zero-sample diagnostics
+    class_coverage: Dict[str, Any] = {}
+    zero_sample_classes: List[str] = []
+    zero_test_sample_classes: List[str] = []
+
+    for cid, cname in sorted(config.classes.items(), key=lambda kv: kv[0]):
+        train_boxes = int(split_reports.get("train", {}).get("class_instances", {}).get(cname, 0))
+        val_boxes = int(split_reports.get("val", {}).get("class_instances", {}).get(cname, 0))
+        test_boxes = int(split_reports.get("test", {}).get("class_instances", {}).get(cname, 0))
+        total_boxes = train_boxes + val_boxes + test_boxes
+        if total_boxes == 0:
+            zero_sample_classes.append(cname)
+        if test_boxes == 0:
+            zero_test_sample_classes.append(cname)
+        class_coverage[cname] = {
+            "class_id": cid,
+            "train_boxes": train_boxes,
+            "val_boxes": val_boxes,
+            "test_boxes": test_boxes,
+            "total_boxes": total_boxes,
+            "evaluation_status": "Evaluated" if test_boxes > 0 else "N/A (0 test samples)",
+        }
+
+    label_mapping_summary = audit_label_mappings(config=config, source_stats=source_stats)
+
+    source_contributions: Dict[str, Any] = {}
+    total_dropped_all_boxes_images = 0
+    total_malformed_lines_skipped = 0
+    for src_name, st in (source_stats or {}).items():
+        src_dropped_all = int(st.get("dropped_all_boxes_images", 0))
+        src_malformed = int(st.get("malformed_lines_skipped", 0))
+        total_dropped_all_boxes_images += src_dropped_all
+        total_malformed_lines_skipped += src_malformed
+        source_contributions[src_name] = {
+            "source_tag": st.get("source_tag"),
+            "status": st.get("status", "unknown"),
+            "images_ingested": int(st.get("total_images_found", 0)),
+            "boxes_loaded": int(st.get("total_boxes_loaded", 0)),
+            "dropped_all_boxes_images": src_dropped_all,
+            "malformed_lines_skipped": src_malformed,
+            "dropped_unmapped_boxes": sum(
+                int(v) for v in (st.get("dropped_unmapped_classes") or {}).values()
+            ),
+            "class_instance_counts": dict(st.get("class_instance_counts") or {}),
+        }
+
     # Consolidated report
     report: Dict[str, Any] = {
         "timestamp": datetime.now().isoformat(),
         "processed_dir": str(out_dir),
         "dry_run": dry_run,
+        "reproducibility": {
+            "seed": int(seed),
+            "split_ratios": effective_split_ratios,
+            "deterministic_file_ordering": True,
+        },
+        "augmentation_config": get_augmentation_config_summary(augment_factor=augment_factor, seed=seed),
         "sources": source_stats or {},
+        "source_contributions": source_contributions,
+        "label_mapping_summary": label_mapping_summary,
+        "dropped_all_boxes_images": total_dropped_all_boxes_images,
+        "malformed_lines_skipped": total_malformed_lines_skipped,
+        "duplicate_stems_renamed": duplicate_stems_renamed,
         "split_counts": split_reports,
+        "class_coverage": class_coverage,
+        "zero_sample_classes": zero_sample_classes,
+        "zero_test_sample_classes": zero_test_sample_classes,
         "total_processed_images": total_processed_images,
         "augmented_sample_count": total_augmented_images,
         "canonical_classes": {str(k): v for k, v in config.classes.items()},
     }
+
+    if zero_sample_classes:
+        report["missing_classes_ingestion_guide"] = get_dataset_c_ingestion_guide()
 
     if not dry_run:
         report_file = out_dir / "dataset_report.json"
@@ -765,7 +1514,6 @@ def update_railway_dataset_yaml(
     header = (
         "# ==============================================================================\n"
         "# AI-Based Multi-Defect Railway Monitoring and Severity Assessment\n"
-        "# Mohan Babu University - Dept. of CSE (AI & ML) - Team B6-B3\n"
         "# Ultralytics YOLO Dataset Configuration (Auto-Generated / Validated)\n"
         "# ==============================================================================\n\n"
     )

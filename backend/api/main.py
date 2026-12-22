@@ -1,6 +1,5 @@
 """FastAPI Application Entrypoint for Railway Defect Monitoring System.
 
-Mohan Babu University - Dept. of CSE (AI & ML) - Team B6-B3.
 Phase 4: FastAPI Inference & Inspection Backend.
 """
 
@@ -46,8 +45,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 app = FastAPI(
     title="AI-Based Multi-Defect Railway Monitoring API",
     description=(
-        "Backend inference, severity assessment, and telemetry API for railway drone inspection. "
-        "Mohan Babu University, Dept. of CSE (AI & ML), Team B6-B3."
+        "Backend inference, heuristic severity assessment, and telemetry API "
+        "for railway drone inspection."
     ),
     version="1.0.0",
     lifespan=lifespan,
@@ -79,13 +78,12 @@ def root() -> Dict[str, str]:
     """Root endpoint providing service metadata and API documentation references."""
     return {
         "service": "AI-Based Multi-Defect Railway Monitoring API",
-        "institution": "Mohan Babu University - Dept. of CSE (AI & ML)",
-        "team": "Team B6-B3",
         "version": "1.0.0",
         "status": "operational",
         "docs_url": "/docs",
         "health_url": "/api/v1/health",
         "metrics_url": "/api/v1/metrics",
+        "benchmarks_url": "/api/v1/benchmarks",
     }
 
 

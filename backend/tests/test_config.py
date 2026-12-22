@@ -117,10 +117,20 @@ class TestAliasResolution:
             ("debris", "obstacle"),
             ("boulder", "obstacle"),
             ("obstacle", "obstacle"),
-            # sleeper_misalignment aliases
-            ("sleeper", "sleeper_misalignment"),
+            ("Animal", "obstacle"),
+            ("Car", "obstacle"),
+            ("Person", "obstacle"),
+            ("Rock", "obstacle"),
+            ("Trash", "obstacle"),
+            ("Tree", "obstacle"),
+            # sleeper_misalignment aliases (defect-specific only)
             ("misaligned_sleeper", "sleeper_misalignment"),
             ("broken_sleeper", "sleeper_misalignment"),
+            ("defective_sleeper", "sleeper_misalignment"),
+            ("damaged_sleeper", "sleeper_misalignment"),
+            ("cracked_sleeper", "sleeper_misalignment"),
+            ("skewed_sleeper", "sleeper_misalignment"),
+            ("displaced_sleeper", "sleeper_misalignment"),
             ("tie_defect", "sleeper_misalignment"),
             ("tie_misalignment", "sleeper_misalignment"),
             ("sleeper_defect", "sleeper_misalignment"),
@@ -147,9 +157,12 @@ class TestAliasResolution:
         assert resolve_alias("rust") == "rail_corrosion"
 
     def test_unrecognized_label_raises_error(self, config: ClassesConfig):
-        """Verify unrecognized labels raise a descriptive ValueError."""
+        """Verify unrecognized and generic intact-risk labels raise ValueError."""
         with pytest.raises(ValueError, match="Unrecognized label"):
             config.resolve_alias("unknown_defect_xyz")
+
+        with pytest.raises(ValueError, match="Unrecognized label"):
+            config.resolve_alias("sleeper")
 
         with pytest.raises(ValueError, match="Invalid label"):
             config.resolve_alias("")
@@ -216,7 +229,7 @@ class TestSeverityThresholdRules:
 
         # Via alias
         assert config.evaluate_severity("misaligned_sleeper", 1) == SeverityLevel.LOW
-        assert config.evaluate_severity("sleeper", 3) == SeverityLevel.HIGH
+        assert config.evaluate_severity("displaced_sleeper", 3) == SeverityLevel.HIGH
 
     def test_obstacle_thresholds(self, config: ClassesConfig):
         """obstacle: mandatory high."""

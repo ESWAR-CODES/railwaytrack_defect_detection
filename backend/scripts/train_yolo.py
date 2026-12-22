@@ -1,6 +1,5 @@
 """CLI Script to Train, Evaluate, and Export YOLO Railway Defect Detection Models.
 
-Mohan Babu University - Dept. of CSE (AI & ML) - Team B6-B3.
 Phase 3: YOLO Model Training & Checkpoint Export.
 """
 
@@ -8,7 +7,9 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 # Add project root to sys.path
@@ -16,7 +17,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from backend.engine.yolo_trainer import YoloTrainConfig, train_railway_model
+from backend.engine.yolo_trainer import (
+    YoloTrainConfig,
+    get_default_workers,
+    train_railway_model,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -69,6 +74,22 @@ def parse_arguments() -> argparse.Namespace:
         help="Compute device ('auto', 'cpu', '0', '1')",
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=get_default_workers(),
+        help="DataLoader worker processes (defaults safely to 0 on Windows, 4 on POSIX)",
+    )
+    parser.add_argument(
+        "--off-onedrive",
+        action="store_true",
+        help="Direct --project output off OneDrive (C:\\yolo_runs\\railway on Windows) while still exporting best.pt and evaluation_metrics.json to --models-dir",
+    )
+    parser.add_argument(
+        "--no-deterministic",
+        action="store_true",
+        help="Disable deterministic CuDNN/PyTorch training mode",
+    )
+    parser.add_argument(
         "--fraction",
         type=float,
         default=1.0,
@@ -112,9 +133,16 @@ def main() -> int:
 
     print("\n" + "=" * 80)
     print(" AI-Based Multi-Defect Railway Monitoring and Severity Assessment")
-    print(" Mohan Babu University - Dept. of CSE (AI & ML) - Team B6-B3")
     print(" Phase 3: YOLO Model Training & Checkpoint Export")
     print("=" * 80 + "\n")
+
+    effective_project = Path(args.project)
+    if args.off_onedrive:
+        effective_project = (
+            Path(r"C:\yolo_runs\railway")
+            if (sys.platform.startswith("win") or os.name == "nt")
+            else Path(tempfile.gettempdir()) / "yolo_runs" / "railway"
+        )
 
     train_config = YoloTrainConfig(
         model_name=args.model,
@@ -123,17 +151,21 @@ def main() -> int:
         batch=args.batch,
         imgsz=args.imgsz,
         device=args.device,
-        project=Path(args.project),
+        workers=args.workers,
+        project=effective_project,
         name=args.name,
         models_dir=Path(args.models_dir),
         fraction=args.fraction,
         seed=args.seed,
+        deterministic=not args.no_deterministic,
         dry_run=args.dry_run,
     )
 
     logger.info(
         f"Training Params: Model={args.model}, Epochs={args.epochs}, Batch={args.batch}, "
-        f"ImgSz={args.imgsz}, Fraction={args.fraction}, Device={args.device}"
+        f"ImgSz={args.imgsz}, Workers={args.workers}, Project={effective_project}, "
+        f"ModelsDir={args.models_dir}, Deterministic={not args.no_deterministic}, "
+        f"Fraction={args.fraction}, Device={args.device}"
     )
 
     report = train_railway_model(train_config)
@@ -144,6 +176,9 @@ def main() -> int:
     print(f"Status:       {report.get('status')}")
     print(f"Model Path:   {report.get('model_path')}")
     print(f"Device Used:  {report.get('device')}")
+    print(f"Epochs/ImgSz: {report.get('epochs')} epochs @ {report.get('imgsz')}px (batch={report.get('batch')}, workers={report.get('workers')})")
+    if report.get("results_csv"):
+        print(f"Results CSV:  {report.get('results_csv')}")
     print("-" * 80)
     metrics = report.get("metrics", {})
     print(f"  • mAP@0.50:       {metrics.get('mAP50', 0.0):.4f}")
@@ -151,9 +186,19 @@ def main() -> int:
     print(f"  • Precision:      {metrics.get('precision', 0.0):.4f}")
     print(f"  • Recall:         {metrics.get('recall', 0.0):.4f}")
     if metrics.get("per_class_map"):
-        print("  • Class Breakdown (mAP@0.50):")
+        print("  • Class Breakdown (mAP@0.50:0.95):")
         for cname, score in metrics["per_class_map"].items():
-            print(f"      - {cname:24s}: {score:.4f}")
+            formatted = f"{score:.4f}" if isinstance(score, (int, float)) else str(score)
+            print(f"      - {cname:24s}: {formatted}")
+    history = report.get("training_history")
+    if history:
+        best_e = history.get("best_epoch_by_map50_95", {})
+        print("-" * 80)
+        print(
+            f"  • Best Val Epoch: {best_e.get('epoch')} "
+            f"(mAP@0.50={best_e.get('mAP50')}, mAP@0.50:0.95={best_e.get('mAP50_95')}), "
+            f"Time={history.get('total_training_time_sec')}s"
+        )
     print("=" * 80 + "\n")
 
     logger.info("YOLO training and evaluation completed successfully.")

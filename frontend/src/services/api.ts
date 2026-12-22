@@ -3,6 +3,7 @@
  */
 
 import {
+  BenchmarksResponse,
   HealthResponse,
   InspectionHistoryResponse,
   InspectionResponse,
@@ -74,6 +75,14 @@ export async function getMetrics(): Promise<MetricsResponse> {
     headers: { Accept: "application/json" },
   });
   return handleResponse<MetricsResponse>(response);
+}
+
+export async function getBenchmarks(): Promise<BenchmarksResponse> {
+  const response = await fetch(`${API_BASE_URL}/benchmarks`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+  });
+  return handleResponse<BenchmarksResponse>(response);
 }
 
 export async function getHistory(limit: number = 20): Promise<InspectionHistoryResponse> {

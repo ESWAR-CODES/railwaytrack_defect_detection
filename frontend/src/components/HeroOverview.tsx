@@ -79,8 +79,8 @@ export const HeroOverview: React.FC<HeroOverviewProps> = ({ onLaunchWorkbench })
           </h1>
 
           <p className="text-base sm:text-xl text-slate-300 font-sans leading-relaxed max-w-3xl">
-            High-resolution drone vision combined with fine-tuned YOLOv11 and deterministic geometric profiling.
-            Instantly identifies track surface anomalies, missing fastenings, and obstacles while calculating a standardized 0–100 Track Risk Index for maintenance dispatch.
+            High-resolution drone vision combined with fine-tuned YOLOv11 and rule-based geometric profiling.
+            Identifies track surface anomalies, missing fastenings, and obstacles while calculating a heuristic 0–100 Track Risk Index for maintenance triage.
           </p>
 
           <div className="pt-4 flex flex-wrap items-center justify-center md:justify-start gap-4">
@@ -107,10 +107,10 @@ export const HeroOverview: React.FC<HeroOverviewProps> = ({ onLaunchWorkbench })
         {/* Severity & Track Risk Index Methodology Overview */}
         <div className="border-b border-border-muted pb-8 space-y-2">
           <h2 className="font-editorial text-2xl sm:text-3xl font-bold text-navy">
-            Target Defect Taxonomy & Severity Rules
+            Target Defect Taxonomy &amp; Rule-Based Severity Scoring
           </h2>
           <p className="text-sm text-text-muted max-w-3xl">
-            Each detection is classified into one of 5 canonical defect categories and rated as <strong className="text-amber-700">Low (10 pts)</strong>, <strong className="text-orange-700">Medium (25 pts)</strong>, or <strong className="text-red-700">High (50 pts)</strong>, culminating in a composite Track Risk Index clamped to 0–100.
+            Each detection is classified into one of 5 canonical defect categories and scored using threshold-based heuristic rules as <strong className="text-amber-700">Low (10 pts)</strong>, <strong className="text-orange-700">Medium (25 pts)</strong>, or <strong className="text-red-700">High (50 pts)</strong>, culminating in a heuristic Track Risk Index clamped to 0–100 (uncalibrated unless validated against expert ground truth).
           </p>
         </div>
 

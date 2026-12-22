@@ -1,6 +1,5 @@
 """Configuration loader and schema validator for Railway Defect Detection.
 
-Mohan Babu University - Dept. of CSE (AI & ML) - Team B6-B3.
 Phase 1: Project Scaffolding & Backend Configuration.
 """
 
@@ -41,10 +40,36 @@ class MandatoryThresholdConfig(BaseModel):
     mandatory_level: SeverityLevel = SeverityLevel.HIGH
 
 
+# Built-in safety guard of intact / non-defect labels that must never map to defect classes
+NON_DEFECT_GUARD_LABELS: tuple[str, ...] = (
+    "fastener_present",
+    "intact_fastener",
+    "normal_fastener",
+    "healthy_fastener",
+    "fastener_ok",
+    "clip_present",
+    "bolt_present",
+    "sleeper_present",
+    "intact_sleeper",
+    "normal_sleeper",
+    "healthy_sleeper",
+    "sleeper_ok",
+    "tie_present",
+    "intact_tie",
+    "normal_tie",
+    "normal_rail",
+    "intact_rail",
+    "rail_track",
+    "no_defect",
+    "background",
+)
+
+
 class ClassesConfig(BaseModel):
     """Validated configuration for canonical classes, aliases, thresholds, and risk weights."""
     classes: Dict[int, str]
     aliases: Dict[str, str]
+    non_defect_labels: List[str] = Field(default_factory=list)
     severity_thresholds: Dict[
         str,
         Union[RatioThresholdConfig, CountThresholdConfig, MandatoryThresholdConfig, Dict[str, Any]],
@@ -55,6 +80,7 @@ class ClassesConfig(BaseModel):
     # Pre-computed reverse lookup for quick access
     _name_to_id: Dict[str, int] = {}
     _normalized_aliases: Dict[str, str] = {}
+    _normalized_non_defect_labels: set[str] = set()
 
     @model_validator(mode="after")
     def validate_classes_and_build_lookups(self) -> ClassesConfig:
@@ -105,6 +131,28 @@ class ClassesConfig(BaseModel):
 
         object.__setattr__(self, "_normalized_aliases", normalized_aliases)
 
+        # Build normalized non-defect exclusion set and verify no non-defect label maps to any defect
+        normalized_non_defect: set[str] = set()
+        for raw_non_defect in list(NON_DEFECT_GUARD_LABELS) + list(self.non_defect_labels):
+            clean_nd = str(raw_non_defect).strip().lower()
+            if not clean_nd:
+                continue
+            variants = {
+                clean_nd,
+                clean_nd.replace("_", " "),
+                clean_nd.replace("-", " "),
+                clean_nd.replace(" ", "_"),
+                clean_nd.replace("-", "_"),
+            }
+            for variant in variants:
+                normalized_non_defect.add(variant)
+                if variant in normalized_aliases:
+                    raise ValueError(
+                        f"Non-defect / intact label '{raw_non_defect}' must not map to "
+                        f"defect class '{normalized_aliases[variant]}'."
+                    )
+        object.__setattr__(self, "_normalized_non_defect_labels", normalized_non_defect)
+
         # Validate risk weights
         for level in SeverityLevel:
             if level.value not in self.risk_weights and level.name not in self.risk_weights:
@@ -146,6 +194,17 @@ class ClassesConfig(BaseModel):
 
         raise ValueError(
             f"Unrecognized label '{raw_label}'. Could not map to any canonical defect class."
+        )
+
+    def is_non_defect_label(self, raw_label: str) -> bool:
+        """Return True if raw_label matches a known intact/non-defect exclusion label."""
+        if not raw_label or not isinstance(raw_label, str):
+            return False
+        cleaned = raw_label.strip().lower()
+        cleaned_underscore = cleaned.replace(" ", "_").replace("-", "_")
+        return (
+            cleaned in self._normalized_non_defect_labels
+            or cleaned_underscore in self._normalized_non_defect_labels
         )
 
     def evaluate_severity(

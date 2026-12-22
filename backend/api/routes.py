@@ -1,6 +1,5 @@
 """FastAPI Route Handlers for Railway Defect Inspection API.
 
-Mohan Babu University - Dept. of CSE (AI & ML) - Team B6-B3.
 Phase 4: FastAPI Inference & Inspection Backend.
 """
 
@@ -20,6 +19,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from fastapi.responses import Response
 
 from backend.api.schemas import (
+    BenchmarksResponse,
     DetectionItem,
     HealthResponse,
     InspectionHistoryItem,
@@ -32,7 +32,14 @@ from backend.api.schemas import (
 )
 from backend.api.store import InspectionStore, get_inspection_store
 from backend.engine.config_loader import ClassesConfig, load_classes_config
+from backend.engine.evaluation_formatter import (
+    load_benchmark_report,
+    load_dataset_summary,
+    load_sleeper_localizer_metrics,
+    sanitize_metrics_payload,
+)
 from backend.engine.inference_service import InferenceService
+from backend.engine.sleeper_alignment import SleeperAlignmentChecker
 
 logger = logging.getLogger("api_routes")
 
@@ -40,8 +47,17 @@ router = APIRouter(prefix="/api/v1", tags=["Inspection & Monitoring"])
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
-# Global InferenceService singleton
+# Global singletons
 _service_instance: Optional[InferenceService] = None
+_sleeper_checker_instance: Optional[SleeperAlignmentChecker] = None
+
+
+def get_sleeper_checker() -> SleeperAlignmentChecker:
+    """Access optional sleeper localizer / geometric alignment checker singleton."""
+    global _sleeper_checker_instance
+    if _sleeper_checker_instance is None:
+        _sleeper_checker_instance = SleeperAlignmentChecker()
+    return _sleeper_checker_instance
 
 
 def get_inference_service() -> InferenceService:
@@ -184,6 +200,7 @@ async def inspect_image(
         overall_risk_level=analysis.overall_risk_level,
         overall_color_hex=analysis.overall_color_hex,
         recommended_action=analysis.recommended_action,
+        scoring_methodology=analysis.scoring_methodology,
     )
 
     detections = [
@@ -208,6 +225,15 @@ async def inspect_image(
     inspection_id = str(uuid.uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
 
+    # Optional geometric sleeper alignment check (graceful if weights absent)
+    sleeper_alignment_result = None
+    try:
+        checker = get_sleeper_checker()
+        if checker.is_available:
+            sleeper_alignment_result, _ = checker.check_image(image_np, draw_overlay=False)
+    except Exception as exc:
+        logger.warning(f"Optional sleeper alignment check skipped: {exc}")
+
     response = InspectionResponse(
         inspection_id=inspection_id,
         filename=filename,
@@ -216,6 +242,7 @@ async def inspect_image(
         confidence_threshold=clamped_conf,
         summary=summary,
         detections=detections,
+        sleeper_alignment=sleeper_alignment_result,
         annotated_image_base64=annotated_base64,
         crops_base64=crops_base64,
         created_at=created_at,
@@ -242,28 +269,57 @@ def get_metrics_path() -> Path:
     return Path(__file__).resolve().parent.parent / "models" / "evaluation_metrics.json"
 
 
+def get_benchmarks_path() -> Path:
+    """Resolve path to the model benchmark report JSON."""
+    return Path(__file__).resolve().parent.parent / "models" / "benchmark_report.json"
+
+
+def get_dataset_report_path() -> Path:
+    """Resolve path to the processed dataset report JSON."""
+    return Path(__file__).resolve().parent.parent / "data" / "processed" / "dataset_report.json"
+
+
+def get_sleeper_localizer_metrics_path() -> Path:
+    """Resolve path to the single-class normal-sleeper localizer metrics JSON."""
+    return Path(__file__).resolve().parent.parent / "models" / "sleeper_localizer_metrics.json"
+
+
 @router.get("/metrics", response_model=MetricsResponse)
 def get_metrics() -> MetricsResponse:
     """Retrieve model training evaluation metrics (mAP50, mAP50-95, precision, recall, per-class mAP)."""
     metrics_path = get_metrics_path()
+    sleeper_metrics = load_sleeper_localizer_metrics(get_sleeper_localizer_metrics_path())
+    benchmark_report = load_benchmark_report(get_benchmarks_path())
 
     if not metrics_path.exists():
         return MetricsResponse(
             status="unavailable",
+            sleeper_localizer_metrics=sleeper_metrics,
+            benchmark_report=benchmark_report,
             message="No evaluation metrics found. Model training has not been executed yet.",
         )
 
     try:
         with open(metrics_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+            raw_data = json.load(f)
+        dataset_summary = load_dataset_summary(get_dataset_report_path())
+        data = sanitize_metrics_payload(raw_data, dataset_summary=dataset_summary) or raw_data
 
         return MetricsResponse(
             status=data.get("status", "available"),
             timestamp=data.get("timestamp"),
             model_path=data.get("model_path"),
             device=data.get("device"),
+            epochs=data.get("epochs"),
+            imgsz=data.get("imgsz"),
+            batch=data.get("batch"),
+            results_csv=data.get("results_csv"),
+            training_history=data.get("training_history"),
             training_parameters=data.get("training_parameters"),
             metrics=data.get("metrics"),
+            dataset_summary=dataset_summary,
+            sleeper_localizer_metrics=sleeper_metrics,
+            benchmark_report=benchmark_report,
             message="Evaluation metrics loaded successfully.",
         )
     except Exception as e:
@@ -271,6 +327,39 @@ def get_metrics() -> MetricsResponse:
         return MetricsResponse(
             status="error",
             message=f"Failed to parse evaluation metrics file: {e}",
+        )
+
+
+@router.get("/benchmarks", response_model=BenchmarksResponse)
+def get_benchmarks() -> BenchmarksResponse:
+    """Retrieve baseline model comparison, ablation study, latency benchmark, and sleeper localizer metrics."""
+    benchmarks_path = get_benchmarks_path()
+    sleeper_metrics = load_sleeper_localizer_metrics(get_sleeper_localizer_metrics_path())
+    if not benchmarks_path.exists():
+        return BenchmarksResponse(
+            status="unavailable",
+            sleeper_localizer_metrics=sleeper_metrics,
+            message="No benchmark report found. Run backend/scripts/run_benchmarks.py to generate it.",
+        )
+
+    try:
+        data = json.loads(benchmarks_path.read_text(encoding="utf-8"))
+        return BenchmarksResponse(
+            status="available",
+            timestamp=data.get("timestamp"),
+            device=data.get("device"),
+            split=data.get("split"),
+            baseline_comparison=data.get("baseline_comparison"),
+            ablation_study=data.get("ablation_study"),
+            latency_benchmark=data.get("latency_benchmark"),
+            sleeper_localizer_metrics=sleeper_metrics,
+            message="Benchmark report loaded successfully.",
+        )
+    except Exception as e:
+        logger.error(f"Failed to read benchmark report file: {e}")
+        return BenchmarksResponse(
+            status="error",
+            message=f"Failed to parse benchmark report file: {e}",
         )
 
 

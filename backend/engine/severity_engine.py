@@ -1,6 +1,5 @@
 """Defect Severity Assessment and Track Risk Index (TRI) Computation Engine.
 
-Mohan Babu University - Dept. of CSE (AI & ML) - Team B6-B3.
 Phase 3: Severity Assessment Engine & Feature Extraction.
 """
 
@@ -32,6 +31,149 @@ RECOMMENDED_ACTIONS: Dict[str, str] = {
     "MEDIUM": "Elevated track hazard detected. Dispatch maintenance crew for localized track repair.",
     "HIGH": "CRITICAL TRACK DEFECT DETECTED. Immediate speed reduction / emergency track closure required.",
 }
+
+
+SEVERITY_LEVELS: Tuple[str, ...] = ("LOW", "MEDIUM", "HIGH")
+
+SEVERITY_METHODOLOGY_NOTE: str = (
+    "Rule-based / heuristic risk scoring: severity tiers and Track Risk Index (TRI) "
+    "use deterministic geometric and count thresholds rather than physical/expert-calibrated "
+    "ground-truth regression until externally validated."
+)
+
+
+@dataclass
+class SeverityValidationReport:
+    """Evaluation report comparing predicted severity tiers against reference/expert labels."""
+    total_samples: int
+    exact_matches: int
+    accuracy: float
+    agreement_rate: float
+    agreement_percent: float
+    within_one_tier_agreement: float
+    cohen_kappa: Optional[float]
+    confusion_matrix: Dict[str, Dict[str, int]]
+    per_class_metrics: Dict[str, Dict[str, Any]]
+    mismatches: List[Dict[str, Any]]
+    methodology_note: str = SEVERITY_METHODOLOGY_NOTE
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert validation report to a serializable dictionary."""
+        return asdict(self)
+
+
+def _normalize_severity_label(label: Union[SeverityLevel, str]) -> str:
+    """Normalize a severity label to LOW, MEDIUM, or HIGH."""
+    raw = label.value if isinstance(label, SeverityLevel) else str(label).strip().upper()
+    if raw not in SEVERITY_LEVELS:
+        raise ValueError(f"Unsupported severity label '{label}'. Expected one of {SEVERITY_LEVELS}.")
+    return raw
+
+
+def validate_severity_labels(
+    y_true: Sequence[Union[SeverityLevel, str]],
+    y_pred: Sequence[Union[SeverityLevel, str]],
+    class_names: Optional[Sequence[Optional[str]]] = None,
+    visual_metrics: Optional[Sequence[Optional[str]]] = None,
+    risk_rationales: Optional[Sequence[Optional[str]]] = None,
+) -> SeverityValidationReport:
+    """Compare predicted severity tiers against reference/expert ground-truth labels.
+
+    Computes exact accuracy, agreement rate, within-one-tier agreement, Cohen's kappa,
+    3x3 confusion matrix (LOW/MEDIUM/HIGH), per-class accuracy, and mismatch diagnostics.
+    """
+    if len(y_true) != len(y_pred):
+        raise ValueError(
+            f"Length mismatch between ground truth ({len(y_true)}) and predictions ({len(y_pred)})."
+        )
+    if class_names is not None and len(class_names) != len(y_true):
+        raise ValueError("Length of class_names must match y_true.")
+
+    matrix: Dict[str, Dict[str, int]] = {
+        gt: {pred: 0 for pred in SEVERITY_LEVELS} for gt in SEVERITY_LEVELS
+    }
+    total = len(y_true)
+    if total == 0:
+        return SeverityValidationReport(
+            total_samples=0,
+            exact_matches=0,
+            accuracy=0.0,
+            agreement_rate=0.0,
+            agreement_percent=0.0,
+            within_one_tier_agreement=0.0,
+            cohen_kappa=None,
+            confusion_matrix=matrix,
+            per_class_metrics={},
+            mismatches=[],
+        )
+
+    tier_index = {lvl: idx for idx, lvl in enumerate(SEVERITY_LEVELS)}
+    exact_matches = 0
+    adjacent_matches = 0
+    per_class_counts: Dict[str, Dict[str, int]] = {}
+    mismatches: List[Dict[str, Any]] = []
+
+    for idx, (raw_gt, raw_pred) in enumerate(zip(y_true, y_pred)):
+        gt = _normalize_severity_label(raw_gt)
+        pred = _normalize_severity_label(raw_pred)
+        matrix[gt][pred] += 1
+
+        is_match = gt == pred
+        if is_match:
+            exact_matches += 1
+        if abs(tier_index[gt] - tier_index[pred]) <= 1:
+            adjacent_matches += 1
+
+        cname = str(class_names[idx]) if (class_names and class_names[idx]) else "unspecified"
+        cls_bucket = per_class_counts.setdefault(cname, {"total": 0, "correct": 0})
+        cls_bucket["total"] += 1
+        if is_match:
+            cls_bucket["correct"] += 1
+        else:
+            mismatches.append(
+                {
+                    "index": idx,
+                    "class_name": cname,
+                    "ground_truth_severity": gt,
+                    "predicted_severity": pred,
+                    "visual_metric": visual_metrics[idx] if visual_metrics else None,
+                    "risk_rationale": risk_rationales[idx] if risk_rationales else None,
+                }
+            )
+
+    accuracy = round(exact_matches / total, 4)
+    within_one = round(adjacent_matches / total, 4)
+
+    # Cohen's kappa: (p_o - p_e) / (1 - p_e)
+    p_o = exact_matches / total
+    p_e = sum(
+        (sum(matrix[lvl][p] for p in SEVERITY_LEVELS) / total)
+        * (sum(matrix[g][lvl] for g in SEVERITY_LEVELS) / total)
+        for lvl in SEVERITY_LEVELS
+    )
+    cohen_kappa = round((p_o - p_e) / (1.0 - p_e), 4) if abs(1.0 - p_e) > 1e-12 else None
+
+    per_class_metrics = {
+        cname: {
+            "total": stats["total"],
+            "correct": stats["correct"],
+            "accuracy": round(stats["correct"] / stats["total"], 4) if stats["total"] > 0 else 0.0,
+        }
+        for cname, stats in per_class_counts.items()
+    }
+
+    return SeverityValidationReport(
+        total_samples=total,
+        exact_matches=exact_matches,
+        accuracy=accuracy,
+        agreement_rate=accuracy,
+        agreement_percent=round(accuracy * 100.0, 2),
+        within_one_tier_agreement=within_one,
+        cohen_kappa=cohen_kappa,
+        confusion_matrix=matrix,
+        per_class_metrics=per_class_metrics,
+        mismatches=mismatches,
+    )
 
 
 @dataclass
@@ -67,6 +209,7 @@ class FrameAnalysis:
     overall_risk_level: str = OverallRiskLevel.NONE.value
     overall_color_hex: str = "#10B981"  # Default Emerald/Green for nominal
     recommended_action: str = RECOMMENDED_ACTIONS["NONE"]
+    scoring_methodology: str = SEVERITY_METHODOLOGY_NOTE
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert frame analysis to a serializable dictionary."""
@@ -332,6 +475,70 @@ class SeverityEngine:
             overall_risk_level=overall_status,
             overall_color_hex=overall_color,
             recommended_action=overall_action,
+            scoring_methodology=SEVERITY_METHODOLOGY_NOTE,
+        )
+
+    def validate_against_ground_truth(
+        self,
+        labeled_records: Sequence[Dict[str, Any]],
+        image_shape: Optional[Tuple[int, int]] = None,
+    ) -> SeverityValidationReport:
+        """Evaluate rule-based severity predictions against expert-labeled reference records.
+
+        Each record may either supply ``predicted_severity`` directly or provide detection
+        fields (``class_name`` / ``class_id``, ``bbox_norm`` / ``bbox_xyxy``, ``confidence``)
+        along with ``ground_truth_severity`` (or ``expected_severity`` / ``reference_severity``).
+        Optional ``frame_detections`` allows evaluating cluster-count classes in full frame context.
+        """
+        y_true: List[str] = []
+        y_pred: List[str] = []
+        class_names: List[Optional[str]] = []
+        visual_metrics: List[Optional[str]] = []
+        rationales: List[Optional[str]] = []
+
+        for rec in labeled_records:
+            gt = (
+                rec.get("ground_truth_severity")
+                or rec.get("expected_severity")
+                or rec.get("reference_severity")
+            )
+            if gt is None:
+                raise ValueError(
+                    "Each validation record must include 'ground_truth_severity' "
+                    "(or 'expected_severity' / 'reference_severity')."
+                )
+
+            if rec.get("predicted_severity") is not None:
+                pred_sev = str(rec["predicted_severity"])
+                cname = rec.get("class_name")
+                vis_metric = rec.get("visual_metric")
+                rationale = rec.get("risk_rationale")
+            else:
+                frame_dets = rec.get("frame_detections")
+                target_idx = int(rec.get("target_index", 0))
+                if frame_dets is not None:
+                    analysis = self.evaluate_detections(frame_dets, image_shape=image_shape)
+                    det = analysis.detections[target_idx]
+                else:
+                    analysis = self.evaluate_detections([rec], image_shape=image_shape)
+                    det = analysis.detections[0]
+                pred_sev = det.severity
+                cname = det.class_name
+                vis_metric = det.visual_metric
+                rationale = det.risk_rationale
+
+            y_true.append(str(gt))
+            y_pred.append(pred_sev)
+            class_names.append(cname)
+            visual_metrics.append(vis_metric)
+            rationales.append(rationale)
+
+        return validate_severity_labels(
+            y_true=y_true,
+            y_pred=y_pred,
+            class_names=class_names,
+            visual_metrics=visual_metrics,
+            risk_rationales=rationales,
         )
 
 
@@ -353,3 +560,11 @@ def evaluate_frame_defects(
 ) -> FrameAnalysis:
     """Convenience helper to evaluate frame defects with default configuration."""
     return get_severity_engine().evaluate_detections(raw_detections, image_shape)
+
+
+def validate_severity_against_ground_truth(
+    labeled_records: Sequence[Dict[str, Any]],
+    image_shape: Optional[Tuple[int, int]] = None,
+) -> SeverityValidationReport:
+    """Convenience helper to validate rule-based severity predictions against ground-truth labels."""
+    return get_severity_engine().validate_against_ground_truth(labeled_records, image_shape)

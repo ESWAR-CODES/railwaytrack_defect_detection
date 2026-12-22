@@ -14,9 +14,12 @@ from backend.engine.config_loader import load_classes_config
 from backend.engine.inference_service import InferenceService
 from backend.engine.severity_engine import (
     RECOMMENDED_ACTIONS,
+    SEVERITY_METHODOLOGY_NOTE,
     FrameAnalysis,
     OverallRiskLevel,
     SeverityEngine,
+    validate_severity_against_ground_truth,
+    validate_severity_labels,
 )
 from backend.engine.vision_annotator import VisionAnnotator, hex_to_bgr
 from backend.engine.yolo_trainer import (
@@ -155,6 +158,63 @@ class TestSeverityEngine:
 
         res_high = severity_engine.evaluate_detections([{"class_name": "obstacle"}])
         assert "critical" in res_high.recommended_action.lower() or "emergency" in res_high.recommended_action.lower()
+        assert "rule-based" in res_high.scoring_methodology.lower()
+        assert res_high.scoring_methodology == SEVERITY_METHODOLOGY_NOTE
+
+    def test_validate_severity_labels_metrics_and_confusion_matrix(self):
+        """Verify accuracy, agreement rate, kappa, confusion matrix, and mismatches."""
+        report = validate_severity_labels(
+            y_true=["LOW", "MEDIUM", "HIGH", "HIGH", "LOW"],
+            y_pred=["LOW", "MEDIUM", "HIGH", "MEDIUM", "LOW"],
+            class_names=["rail_crack", "rail_crack", "obstacle", "rail_corrosion", "missing_fastener"],
+        )
+        assert report.total_samples == 5
+        assert report.exact_matches == 4
+        assert report.accuracy == pytest.approx(0.8, rel=1e-4)
+        assert report.agreement_rate == pytest.approx(0.8, rel=1e-4)
+        assert report.agreement_percent == pytest.approx(80.0, rel=1e-4)
+        assert report.within_one_tier_agreement == pytest.approx(1.0, rel=1e-4)
+        assert report.cohen_kappa is not None
+        assert report.confusion_matrix["LOW"]["LOW"] == 2
+        assert report.confusion_matrix["MEDIUM"]["MEDIUM"] == 1
+        assert report.confusion_matrix["HIGH"]["HIGH"] == 1
+        assert report.confusion_matrix["HIGH"]["MEDIUM"] == 1
+        assert len(report.mismatches) == 1
+        assert report.mismatches[0]["class_name"] == "rail_corrosion"
+        assert "heuristic" in report.methodology_note.lower()
+
+    def test_validate_severity_against_ground_truth_detections(self, severity_engine: SeverityEngine):
+        """Validate SeverityEngine predictions directly against reference severity records."""
+        records = [
+            {
+                "class_name": "rail_crack",
+                "confidence": 0.8,
+                "bbox_norm": [0.5, 0.5, 0.01, 0.01],
+                "ground_truth_severity": "LOW",
+            },
+            {
+                "class_name": "obstacle",
+                "confidence": 0.9,
+                "bbox_norm": [0.5, 0.5, 0.05, 0.05],
+                "ground_truth_severity": "HIGH",
+            },
+            {
+                "frame_detections": [
+                    {"class_name": "missing_fastener", "confidence": 0.85, "bbox_norm": [0.3, 0.5, 0.05, 0.05]},
+                    {"class_name": "missing_fastener", "confidence": 0.85, "bbox_norm": [0.6, 0.5, 0.05, 0.05]},
+                    {"class_name": "missing_fastener", "confidence": 0.85, "bbox_norm": [0.8, 0.5, 0.05, 0.05]},
+                ],
+                "target_index": 0,
+                "ground_truth_severity": "HIGH",
+            },
+        ]
+        report = severity_engine.validate_against_ground_truth(records)
+        assert report.total_samples == 3
+        assert report.accuracy == 1.0
+        assert report.mismatches == []
+
+        conv_report = validate_severity_against_ground_truth(records)
+        assert conv_report.exact_matches == 3
 
 
 class TestVisionAnnotator:

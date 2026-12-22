@@ -1,7 +1,6 @@
 # ==============================================================================
 # AI-Based Multi-Defect Railway Monitoring and Severity Assessment
-# Mohan Babu University - Dept. of CSE (AI & ML) - Team B6-B3
-# Canonical Classes, Alias Normalization, and Severity Threshold Configuration
+# Canonical Classes, Alias Normalization, Non-Defect Guards, and Severity Config
 # ==============================================================================
 
 # Canonical 5-class defect taxonomy
@@ -66,15 +65,51 @@ aliases:
   stone: obstacle
   debris: obstacle
   boulder: obstacle
+  rail_obstacle: obstacle
+  track_obstacle: obstacle
+  animal: obstacle
+  car: obstacle
+  person: obstacle
+  trash: obstacle
+  tree: obstacle
 
   # --- Class 4: sleeper_misalignment ---
   sleeper_misalignment: sleeper_misalignment
-  sleeper: sleeper_misalignment
   misaligned_sleeper: sleeper_misalignment
   broken_sleeper: sleeper_misalignment
+  defective_sleeper: sleeper_misalignment
+  damaged_sleeper: sleeper_misalignment
+  cracked_sleeper: sleeper_misalignment
+  skewed_sleeper: sleeper_misalignment
+  displaced_sleeper: sleeper_misalignment
   tie_defect: sleeper_misalignment
   tie_misalignment: sleeper_misalignment
   sleeper_defect: sleeper_misalignment
+
+# Explicit non-defect / intact infrastructure labels that must NEVER map into
+# missing_fastener, sleeper_misalignment, or any canonical defect class.
+# Any raw annotations with these labels are dropped during harmonization.
+non_defect_labels:
+  - fastener_present
+  - intact_fastener
+  - normal_fastener
+  - healthy_fastener
+  - fastener_ok
+  - clip_present
+  - bolt_present
+  - sleeper_present
+  - intact_sleeper
+  - normal_sleeper
+  - healthy_sleeper
+  - sleeper_ok
+  - tie_present
+  - intact_tie
+  - normal_tie
+  - normal_rail
+  - intact_rail
+  - rail_track
+  - no_defect
+  - background
 
 # Deterministic Severity Thresholds per Class
 severity_thresholds:

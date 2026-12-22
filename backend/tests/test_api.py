@@ -221,6 +221,13 @@ def test_metrics_endpoint_when_file_exists(client: TestClient) -> None:
         assert data["metrics"] is not None
         assert "mAP50" in data["metrics"]
         assert "per_class_map" in data["metrics"]
+        test_instances = data["dataset_summary"]["split_counts"]["test"]["class_instances"]
+        if test_instances.get("obstacle", 0) > 0:
+            assert isinstance(data["metrics"]["per_class_map"]["obstacle"], (int, float))
+        else:
+            assert data["metrics"]["per_class_map"]["obstacle"] == "N/A (0 test samples)"
+        assert data["metrics"]["per_class_map"]["sleeper_misalignment"] == "N/A (0 test samples)"
+        assert data["dataset_summary"]["total_processed_images"] >= 1
     else:
         assert data["status"] == "unavailable"
 
@@ -236,6 +243,39 @@ def test_metrics_endpoint_when_file_missing(client: TestClient, monkeypatch: pyt
     data = response.json()
     assert data["status"] == "unavailable"
     assert "not been executed yet" in data["message"]
+
+
+def test_benchmarks_endpoint_available_and_missing(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify /api/v1/benchmarks handles missing and present benchmark_report.json cleanly."""
+    monkeypatch.setattr(
+        "backend.api.routes.get_benchmarks_path",
+        lambda: tmp_path / "missing_benchmark_report.json",
+    )
+    res_missing = client.get("/api/v1/benchmarks")
+    assert res_missing.status_code == 200
+    assert res_missing.json()["status"] == "unavailable"
+
+    bench_path = tmp_path / "benchmark_report.json"
+    bench_path.write_text(
+        json.dumps(
+            {
+                "timestamp": "2026-12-18T10:00:00",
+                "device": "0",
+                "split": "test",
+                "baseline_comparison": [{"model_name": "yolo11n.pt", "mAP50": 0.45}],
+                "latency_benchmark": {"fps": 110.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("backend.api.routes.get_benchmarks_path", lambda: bench_path)
+    res_ok = client.get("/api/v1/benchmarks")
+    assert res_ok.status_code == 200
+    payload = res_ok.json()
+    assert payload["status"] == "available"
+    assert payload["latency_benchmark"]["fps"] == 110.0
 
 
 # ------------------------------------------------------------------------------

@@ -14,6 +14,9 @@ backend/data/processed/**
 !backend/data/processed/
 !backend/data/processed/**/.gitkeep
 
+backend/data/processed_sleeper/**
+backend/data/audit_reports/**
+
 backend/data/samples/**
 !backend/data/samples/
 !backend/data/samples/**/.gitkeep
